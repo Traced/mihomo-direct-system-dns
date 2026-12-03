@@ -4,6 +4,20 @@
 
 本地 macOS arm64、Go 1.27.1：补丁严格应用成功；发布门槛的回归测试、竞态检测、全模块 go vet、两个 macOS 架构编译、原生版本与配置检查通过。自动化故障测试覆盖缺包、报告源码混用、关键测试缺失/跳过、测试失败、上传失败及远端摘要错误，均确认不能发布正式包。
 
+## 云端发布验收
+
+[完整成功运行](https://github.com/Traced/mihomo-direct-system-dns/actions/runs/47054026482) 已发布 [v1.19.34-direct-system-dns.2](https://github.com/Traced/mihomo-direct-system-dns/releases/tag/v1.19.34-direct-system-dns.2)：
+
+- macOS arm64：44 项测试（含子测试）通过，无跳过；Windows amd64：45 项通过，无跳过。
+- Linux amd64：44 项通过。普通用户测试阶段跳过了需要特权的接口/mark 测试，随后以 root 单独实际运行通过；现场系统 DNS 配置快照测试未启用，不能视为已通过。
+- 三个平台均通过竞态检测、全主模块 go vet、原生核心版本/配置检查，另一个架构的核心和关键测试代码也编译成功，六个包齐全。
+- 正式发布前核对全部上传资产。发布后再次核对 25 个远端资产的 SHA-256，并下载 16 个文件校验，其中包括 macOS arm64 包；解压后的核心再次通过版本与示例配置检查。
+- [同一版本重复检查](https://github.com/Traced/mihomo-direct-system-dns/actions/runs/47054626868) 成功跳过构建和发布，没有重复生成 Release。
+
+首次发布阶段遇到 GitHub 按 tag 查询未发布草稿返回 404，流程因此保持草稿状态。发布脚本现通过分页列表定位草稿，再使用数字 Release ID 校验上传资产；已用真实草稿确认并增加回归测试。发布保护测试共 13 项通过。
+
+## 额外的上游协议检查
+
 此外执行 `SKIP_INTEROP_TEST=1 CGO_ENABLED=0 go test -tags with_gvisor ./...` 时，上游 `listener/inbound` 并发协议测试出现错误；该全量测试没有通过，不能将定向回归通过表述为所有上游测试通过。
 
 为排查是否由补丁引起，从上述官方提交单独导出未修改的源码，使用相同机器、工具链与参数对照 `TestInboundVless_XHTTP_H1_Encryption`。官方源码连续三次单独运行曾通过，进一步十次重复运行也在 `stream-up/nosplit/reuse/Concurrent` 复现 `io: read/write on closed pipe`，与补丁版观察到的错误一致。该测试使用本机回环上的模拟 VLESS/XHTTP 连接与模拟 tunnel，不是微信页面测试。没有修改协议实现或将这些失败改写成通过。
