@@ -1,0 +1,1959 @@
+diff --git a/adapter/outbound/direct.go b/adapter/outbound/direct.go
+index 1e2b2ef..ce038de 100644
+--- a/adapter/outbound/direct.go
++++ b/adapter/outbound/direct.go
+@@ -3,6 +3,8 @@ package outbound
+ import (
+ 	"context"
+ 	"fmt"
++	"net"
++	"strconv"
+ 
+ 	"github.com/metacubex/mihomo/component/dialer"
+ 	"github.com/metacubex/mihomo/component/loopback"
+@@ -26,8 +28,16 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
+ 		return nil, err
+ 	}
+ 	opts := d.DialOptions()
+-	opts = append(opts, dialer.WithResolver(resolver.DirectHostResolver))
+-	c, err := dialer.DialContext(ctx, "tcp", metadata.RemoteAddress(), opts...)
++	address := metadata.RemoteAddress()
++	if host := d.resolveHost(metadata); host != "" {
++		r, err := d.hostResolver(metadata)
++		if err != nil {
++			return nil, err
++		}
++		opts = append(opts, dialer.WithResolver(r))
++		address = net.JoinHostPort(host, strconv.Itoa(int(metadata.DstPort)))
++	}
++	c, err := dialer.DialContext(ctx, "tcp", address, opts...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -50,8 +60,16 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
+ }
+ 
+ func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+-	if (!metadata.Resolved() || resolver.DirectHostResolver != resolver.DefaultResolver) && metadata.Host != "" {
+-		ip, err := resolveIPWithResolver(ctx, metadata.Host, d.prefer, resolver.DirectHostResolver)
++	host := d.resolveHost(metadata)
++	if host == "" {
++		return nil
++	}
++	r, err := d.hostResolver(metadata)
++	if err != nil {
++		return err
++	}
++	if host != "" && (d.useSystemDNS(metadata) || !metadata.Resolved() || r != resolver.DefaultResolver) {
++		ip, err := resolveIPWithResolver(ctx, host, d.prefer, r)
+ 		if err != nil {
+ 			return fmt.Errorf("can't resolve ip: %w", err)
+ 		}
+@@ -60,6 +78,30 @@ func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+ 	return nil
+ }
+ 
++func (d *Direct) useSystemDNS(metadata *C.Metadata) bool {
++	return d.Type() == C.Direct && !metadata.DNSUseConfigured
++}
++
++func (d *Direct) hostResolver(metadata *C.Metadata) (resolver.Resolver, error) {
++	if !d.useSystemDNS(metadata) {
++		return resolver.DirectHostResolver, nil
++	}
++	if resolver.DirectSystemResolver == nil {
++		return nil, fmt.Errorf("DIRECT system DNS is not initialized")
++	}
++	return resolver.DirectSystemResolver, nil
++}
++
++func (d *Direct) resolveHost(metadata *C.Metadata) string {
++	if metadata.Host != "" {
++		return metadata.Host
++	}
++	if d.useSystemDNS(metadata) {
++		return metadata.DirectDNSHost
++	}
++	return ""
++}
++
+ func (d *Direct) IsL3Protocol(metadata *C.Metadata) bool {
+ 	return true // tell DNSDialer don't send domain to DialContext, avoid lookback to DefaultResolver
+ }
+diff --git a/adapter/outbound/direct_system_test.go b/adapter/outbound/direct_system_test.go
+new file mode 100644
+index 0000000..7e31d2e
+--- /dev/null
++++ b/adapter/outbound/direct_system_test.go
+@@ -0,0 +1,135 @@
++package outbound_test
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"strconv"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	"github.com/metacubex/mihomo/component/proxydialer"
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type testResolver struct {
++	resolver.Resolver
++	ip    netip.Addr
++	calls int
++	fail  bool
++}
++
++func (r *testResolver) Invalid() bool { return true }
++func (r *testResolver) LookupIPv4(context.Context, string) ([]netip.Addr, error) {
++	r.calls++
++	if r.fail {
++		return nil, errors.New("system DNS failed")
++	}
++	return []netip.Addr{r.ip}, nil
++}
++func (r *testResolver) LookupIP(c context.Context, h string) ([]netip.Addr, error) {
++	return r.LookupIPv4(c, h)
++}
++func (r *testResolver) LookupIPv6(context.Context, string) ([]netip.Addr, error) {
++	return nil, resolver.ErrIPNotFound
++}
++
++func TestDirectSystemAtActualLeaf(t *testing.T) {
++	system := &testResolver{ip: netip.MustParseAddr("127.0.0.1")}
++	configured := &testResolver{ip: netip.MustParseAddr("192.0.2.10")}
++	oldS, oldD, oldR, old6 := resolver.DirectSystemResolver, resolver.DirectHostResolver, resolver.DefaultResolver, resolver.DisableIPv6
++	resolver.DirectSystemResolver, resolver.DirectHostResolver, resolver.DefaultResolver, resolver.DisableIPv6 = system, configured, configured, true
++	defer func() {
++		resolver.DirectSystemResolver, resolver.DirectHostResolver, resolver.DefaultResolver, resolver.DisableIPv6 = oldS, oldD, oldR, old6
++	}()
++	direct := adapter.NewProxy(outbound.NewDirect())
++	named := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "local-exit"}))
++	proxyMap := map[string]C.Proxy{"DIRECT": direct, "local-exit": named, "COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}
++	group, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "inner", "type": "select", "proxies": []string{"local-exit"}}, proxyMap, map[string]P.ProxyProvider{}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	proxyMap["inner"] = adapter.NewProxy(group)
++	outer, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "outer", "type": "select", "proxies": []string{"inner"}}, proxyMap, map[string]P.ProxyProvider{}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	go func() {
++		for {
++			c, e := listener.Accept()
++			if e != nil {
++				return
++			}
++			c.Close()
++		}
++	}()
++	port := uint16(listener.Addr().(*net.TCPAddr).Port)
++	for _, leaf := range []C.ProxyAdapter{direct, outer} {
++		for _, mode := range []C.DNSMode{C.DNSFakeIP, C.DNSMapping} {
++			m := (&C.Metadata{Host: "same.example", DstIP: netip.MustParseAddr("192.0.2.10"), DstPort: port, NetWork: C.TCP, DNSMode: mode}).Pure()
++			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++			conn, e := leaf.DialContext(ctx, m)
++			cancel()
++			if e != nil {
++				t.Fatal(e)
++			}
++			conn.Close()
++			if m.DstIP.String() != "192.0.2.10" {
++				t.Fatal("TCP modified rule metadata")
++			}
++			m.NetWork = C.UDP
++			pc, e := leaf.ListenPacketContext(context.Background(), m)
++			if e != nil {
++				t.Fatal(e)
++			}
++			pc.Close()
++			if m.DstIP.String() != "127.0.0.1" {
++				t.Fatal("UDP reused rule/proxy IP")
++			}
++		}
++	}
++	if configured.calls != 0 || system.calls < 8 {
++		t.Fatalf("system=%d configured=%d", system.calls, configured.calls)
++	}
++	// Non-DIRECT COMPATIBLE and base proxy UDP keep the old resolver/result.
++	m := &C.Metadata{Host: "same.example", NetWork: C.UDP}
++	if err := outbound.NewCompatible().ResolveUDP(context.Background(), m); err != nil || m.DstIP.String() != "192.0.2.10" {
++		t.Fatalf("compatible changed: %v %v", m, err)
++	}
++	before := system.calls
++	m = (&C.Metadata{Host: "same.example", DstIP: netip.MustParseAddr("192.0.2.10"), DNSMode: C.DNSMapping}).Pure()
++	if err := outbound.NewBase(outbound.BaseOption{}).ResolveUDP(context.Background(), m); err != nil || system.calls != before {
++		t.Fatal("proxy entered system resolver")
++	}
++	// Fail closed, even if the old resolved IP is available.
++	system.fail = true
++	if err := outbound.NewDirect().ResolveUDP(context.Background(), &C.Metadata{Host: "same.example", DstIP: netip.MustParseAddr("192.0.2.10")}); err == nil {
++		t.Fatal("silently reused old IP on system DNS failure")
++	}
++	// Literal addresses do not need DNS at all.
++	configured.ip = netip.MustParseAddr("127.0.0.1")
++	before = system.calls
++	underlay, err := proxydialer.New(direct, false).DialContext(context.Background(), "tcp", net.JoinHostPort("proxy-server.example", strconv.Itoa(int(port))))
++	if err != nil {
++		t.Fatal(err)
++	}
++	underlay.Close()
++	if system.calls != before {
++		t.Fatal("proxy underlay used system DNS")
++	}
++	resolver.DirectSystemResolver = nil
++	if err := outbound.NewDirect().ResolveUDP(context.Background(), &C.Metadata{DstIP: netip.MustParseAddr("127.0.0.1")}); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/component/proxydialer/proxydialer.go b/component/proxydialer/proxydialer.go
+index 78cf12e..162882d 100644
+--- a/component/proxydialer/proxydialer.go
++++ b/component/proxydialer/proxydialer.go
+@@ -22,7 +22,7 @@ func New(proxy C.ProxyAdapter, statistic bool) C.Dialer {
+ }
+ 
+ func (p proxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+-	currentMeta := &C.Metadata{Type: C.INNER}
++	currentMeta := &C.Metadata{Type: C.INNER, DNSUseConfigured: true}
+ 	if err := currentMeta.SetRemoteAddress(address); err != nil {
+ 		return nil, err
+ 	}
+@@ -54,7 +54,7 @@ func (p proxyDialer) ListenPacket(ctx context.Context, network, address string,
+ 	if !strings.HasPrefix(network, "udp") {
+ 		return nil, fmt.Errorf("proxyDialer only support udp network, but got: %s", network)
+ 	}
+-	currentMeta := &C.Metadata{Type: C.INNER, DstIP: rAddrPort.Addr(), DstPort: rAddrPort.Port()}
++	currentMeta := &C.Metadata{Type: C.INNER, DNSUseConfigured: true, DstIP: rAddrPort.Addr(), DstPort: rAddrPort.Port()}
+ 	return p.listenPacket(ctx, currentMeta)
+ }
+ 
+diff --git a/component/resolver/resolver.go b/component/resolver/resolver.go
+index e87a910..1780cb8 100644
+--- a/component/resolver/resolver.go
++++ b/component/resolver/resolver.go
+@@ -24,6 +24,10 @@ var (
+ 	// DirectHostResolver resolve ip for direct outbound host, only nil when DefaultResolver is nil
+ 	DirectHostResolver Resolver
+ 
++	// DirectSystemResolver is isolated from configured DNS and is used only by
++	// actual DIRECT adapters, after rule/group selection.
++	DirectSystemResolver Resolver
++
+ 	// SystemResolver always using system dns, and was init in dns module
+ 	SystemResolver Resolver
+ 
+@@ -231,6 +235,9 @@ func ResolveECH(ctx context.Context, host string) ([]byte, error) {
+ }
+ 
+ func ClearCache() {
++	if DirectSystemResolver != nil {
++		go DirectSystemResolver.ClearCache()
++	}
+ 	if DefaultResolver != nil {
+ 		go DefaultResolver.ClearCache()
+ 	}
+@@ -238,6 +245,9 @@ func ClearCache() {
+ }
+ 
+ func ResetConnection() {
++	if DirectSystemResolver != nil {
++		go DirectSystemResolver.ResetConnection()
++	}
+ 	if DefaultResolver != nil {
+ 		go DefaultResolver.ResetConnection()
+ 	}
+diff --git a/constant/metadata.go b/constant/metadata.go
+index 76d1e0e..1f0410f 100644
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -215,6 +215,10 @@ type Metadata struct {
+ 
+ 	RawSrcAddr net.Addr `json:"-"`
+ 	RawDstAddr net.Addr `json:"-"`
++	// Preserve mapped domains for DIRECT without changing proxy wire metadata.
++	DirectDNSHost string `json:"-"`
++	// DNS/proxy transport connections retain their configured bootstrap resolver.
++	DNSUseConfigured bool `json:"-"`
+ 	// Only domain rule
+ 	SniffHost string `json:"sniffHost"`
+ }
+@@ -280,6 +284,9 @@ func (m *Metadata) RuleHost() string {
+ func (m *Metadata) Pure() *Metadata {
+ 	if (m.DNSMode == DNSMapping || m.DNSMode == DNSHosts) && m.DstIP.IsValid() {
+ 		copyM := *m
++		if m.DNSMode == DNSMapping && m.Host != "" {
++			copyM.DirectDNSHost = m.Host
++		}
+ 		copyM.Host = ""
+ 		return &copyM
+ 	}
+diff --git a/dns/direct_system.go b/dns/direct_system.go
+new file mode 100644
+index 0000000..ae4ecd9
+--- /dev/null
++++ b/dns/direct_system.go
+@@ -0,0 +1,275 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/component/resolver/hosts"
++	"github.com/metacubex/mihomo/log"
++	D "github.com/miekg/dns"
++)
++
++// This resolver never calls the tunnel, configured nameservers, or SystemResolver
++// (the latter has public fallback servers). Each network snapshot owns its cache.
++type directSystemResolver struct {
++	mu           sync.Mutex
++	ipv6         bool
++	tunDevice    string
++	key          string
++	current      *Resolver
++	snapshot     systemDNSSnapshot
++	readSnapshot func(context.Context) (systemDNSSnapshot, error)
++}
++
++type systemDNSSnapshot struct {
++	key              string
++	defaultInterface string
++	resolvers        []systemDNSRoute
++	search           []string
++	localAddresses   []netip.Addr
++}
++
++type systemDNSRoute struct {
++	domain      string
++	servers     []string
++	iface       string
++	port        string
++	order       int
++	mdns        bool
++	primary     bool
++	unavailable string
++}
++
++func NewDirectSystemResolver(ipv6 bool, tunDevice string) resolver.Resolver {
++	return &directSystemResolver{ipv6: ipv6, tunDevice: tunDevice, readSnapshot: readSystemDNSSnapshot}
++}
++
++func (r *directSystemResolver) get(ctx context.Context) (*Resolver, systemDNSSnapshot, error) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	// Read before consulting the answer cache, including on cache hits. A network
++	// change cannot reuse addresses learned on the previous network.
++	snapshot, err := r.readSnapshot(ctx)
++	if err != nil {
++		return nil, snapshot, fmt.Errorf("DIRECT system DNS configuration: %w", err)
++	}
++	if r.current == nil || r.key != snapshot.key {
++		r.current = &Resolver{ipv6: r.ipv6, cache: (Config{}).newCache(), main: []dnsClient{
++			&directSystemClient{snapshot: snapshot, tunDevice: r.tunDevice},
++		}}
++		r.key, r.snapshot = snapshot.key, snapshot
++		log.Debugln("[DIRECT-DNS] system network changed; using a fresh independent cache (interface %s)", snapshot.defaultInterface)
++	}
++	return r.current, r.snapshot, nil
++}
++
++func (r *directSystemResolver) lookup(ctx context.Context, host string, family int) ([]netip.Addr, error) {
++	if ip, err := netip.ParseAddr(host); err == nil {
++		ip = ip.Unmap()
++		if family == 4 && !ip.Is4() || family == 6 && !ip.Is6() {
++			return nil, resolver.ErrIPVersion
++		}
++		return []netip.Addr{ip}, nil
++	}
++	// /etc/hosts is part of system resolution, independently of proxy DNS settings.
++	static, _ := hosts.LookupStaticHost(host)
++	var ips []netip.Addr
++	for _, value := range static {
++		if ip, err := netip.ParseAddr(value); err == nil && (family == 0 || family == 4 && ip.Is4() || family == 6 && ip.Is6()) {
++			ips = append(ips, ip.Unmap())
++		}
++	}
++	if len(ips) > 0 {
++		return ips, nil
++	}
++	rr, snapshot, err := r.get(ctx)
++	if err != nil {
++		return nil, err
++	}
++	candidates := []string{host}
++	if !strings.Contains(host, ".") {
++		candidates = nil
++		for _, suffix := range snapshot.search {
++			candidates = append(candidates, host+"."+suffix)
++		}
++		candidates = append(candidates, host)
++	}
++	for _, candidate := range candidates {
++		switch family {
++		case 4:
++			ips, err = rr.LookupIPv4(ctx, candidate)
++		case 6:
++			ips, err = rr.LookupIPv6(ctx, candidate)
++		default:
++			ips, err = rr.LookupIP(ctx, candidate)
++		}
++		if err == nil && len(ips) > 0 {
++			return ips, nil
++		}
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++	}
++	if err == nil {
++		err = resolver.ErrIPNotFound
++	}
++	return nil, err
++}
++
++func (r *directSystemResolver) LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
++	if !r.ipv6 {
++		return r.lookup(ctx, host, 4)
++	}
++	return r.lookup(ctx, host, 0)
++}
++func (r *directSystemResolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
++	return r.lookup(ctx, host, 4)
++}
++func (r *directSystemResolver) LookupIPv6(ctx context.Context, host string) ([]netip.Addr, error) {
++	if !r.ipv6 {
++		return nil, resolver.ErrIPv6Disabled
++	}
++	return r.lookup(ctx, host, 6)
++}
++func (r *directSystemResolver) ResolveECH(ctx context.Context, host string) ([]byte, error) {
++	rr, _, err := r.get(ctx)
++	if err != nil {
++		return nil, err
++	}
++	return rr.ResolveECH(ctx, host)
++}
++func (r *directSystemResolver) ExchangeContext(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
++	rr, _, err := r.get(ctx)
++	if err != nil {
++		return nil, err
++	}
++	return rr.ExchangeContext(ctx, msg)
++}
++func (r *directSystemResolver) Invalid() bool { return true } // usable even when system DNS fails; never fall back
++func (r *directSystemResolver) ClearCache() {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.current = nil
++}
++func (r *directSystemResolver) ResetConnection() { r.ClearCache() }
++
++type directSystemClient struct {
++	snapshot  systemDNSSnapshot
++	tunDevice string
++}
++
++func (c *directSystemClient) Address() string  { return "DIRECT-system" }
++func (c *directSystemClient) ResetConnection() {}
++
++func (s systemDNSSnapshot) route(host string) (systemDNSRoute, error) {
++	host = strings.ToLower(strings.TrimSuffix(host, "."))
++	best, specificity := -1, -1
++	for i, route := range s.resolvers {
++		domain := strings.ToLower(strings.Trim(route.domain, "."))
++		match := 0
++		if domain != "" && (host == domain || strings.HasSuffix(host, "."+domain)) {
++			match = len(domain)
++		} else if !route.primary && domain != "" {
++			continue
++		}
++		if match > specificity || match == specificity && best >= 0 && route.order < s.resolvers[best].order {
++			best, specificity = i, match
++		}
++	}
++	if best < 0 {
++		return systemDNSRoute{}, errors.New("no system resolver for domain")
++	}
++	route := s.resolvers[best]
++	if route.iface == "" {
++		route.iface = s.defaultInterface
++	}
++	if route.port == "" {
++		route.port = "53"
++	}
++	return route, nil
++}
++
++func (c *directSystemClient) ExchangeContext(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
++	if len(msg.Question) != 1 {
++		return nil, errors.New("DIRECT system DNS requires one question")
++	}
++	route, err := c.snapshot.route(msg.Question[0].Name)
++	if err != nil {
++		return nil, err
++	}
++	if route.unavailable != "" {
++		return nil, errors.New(route.unavailable)
++	}
++	if route.iface == "" || route.iface == c.tunDevice {
++		return nil, errors.New("DIRECT system DNS has no safe egress interface")
++	}
++	if route.mdns {
++		return exchangeSystemMDNS(ctx, msg, route.iface)
++	}
++	if len(route.servers) == 0 {
++		return nil, errors.New("no system nameservers; refusing public DNS fallback")
++	}
++	var lastErr error
++	// Keep the system's server order; don't race unrelated DNS servers.
++	for _, server := range route.servers {
++		ip, err := netip.ParseAddr(server)
++		local := false
++		for _, addr := range c.snapshot.localAddresses {
++			if addr.Unmap() == ip.WithZone("").Unmap() {
++				local = true
++				break
++			}
++		}
++		if err != nil || local || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || resolver.IsFakeIP(ip) || resolver.IsSystemDnsBlacklisted(server) {
++			lastErr = fmt.Errorf("unsafe system DNS server %q; refusing possible DNS loop", server)
++			continue
++		}
++		if ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() == "" {
++			ip = ip.WithZone(route.iface)
++		}
++		address := net.JoinHostPort(ip.String(), route.port)
++		queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
++		answer, err := exchangeBoundDNS(queryCtx, msg, address, route.iface)
++		cancel()
++		if err == nil && answer.Rcode != D.RcodeServerFailure && answer.Rcode != D.RcodeRefused {
++			log.Debugln("[DIRECT-DNS] %s %s via system %s on %s --> %s", msg.Question[0].Name, D.TypeToString[msg.Question[0].Qtype], address, route.iface, msgToLogString(answer))
++			return answer, nil
++		}
++		if err == nil {
++			err = fmt.Errorf("system DNS response: %s", D.RcodeToString[answer.Rcode])
++		}
++		lastErr = err
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++	}
++	return nil, fmt.Errorf("DIRECT system DNS failed: %w", lastErr)
++}
++
++func exchangeBoundDNS(ctx context.Context, msg *D.Msg, address, iface string) (*D.Msg, error) {
++	for _, network := range []string{"udp", "tcp"} {
++		conn, err := dialSystemDNS(ctx, network, address, iface)
++		if err != nil {
++			return nil, err
++		}
++		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++		client := &D.Client{Net: network, Timeout: 2 * time.Second, UDPSize: 4096}
++		answer, _, err := client.ExchangeWithConnContext(ctx, msg, &D.Conn{Conn: conn, UDPSize: 4096})
++		stop()
++		_ = conn.Close()
++		if err != nil {
++			return nil, err
++		}
++		if !answer.Truncated {
++			return answer, nil
++		}
++	}
++	return nil, errors.New("system DNS response is truncated over TCP")
++}
+diff --git a/dns/direct_system_config.go b/dns/direct_system_config.go
+new file mode 100644
+index 0000000..f41466d
+--- /dev/null
++++ b/dns/direct_system_config.go
+@@ -0,0 +1,78 @@
++package dns
++
++import (
++	"bufio"
++	"errors"
++	"strconv"
++	"strings"
++)
++
++func parseSystemDNS(text, defaultInterface string) (systemDNSSnapshot, error) {
++	s := systemDNSSnapshot{defaultInterface: defaultInterface}
++	var current *systemDNSRoute
++	scoped := false
++	scanner := bufio.NewScanner(strings.NewReader(text))
++	for scanner.Scan() {
++		line := strings.TrimSpace(scanner.Text())
++		if strings.HasPrefix(line, "DNS configuration (") {
++			scoped = true
++			current = nil
++			continue
++		}
++		// These are duplicates restricted to explicitly scoped application queries.
++		// A normal unscoped destination uses the default/supplemental section above.
++		if scoped {
++			continue
++		}
++		if strings.HasPrefix(line, "resolver #") {
++			s.resolvers = append(s.resolvers, systemDNSRoute{primary: len(s.resolvers) == 0, port: "53", order: 200000})
++			current = &s.resolvers[len(s.resolvers)-1]
++			continue
++		}
++		if current == nil {
++			continue
++		}
++		key, value, ok := strings.Cut(line, ":")
++		if !ok {
++			continue
++		}
++		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
++		switch {
++		case key == "domain":
++			current.domain = value
++		case strings.HasPrefix(key, "nameserver["):
++			current.servers = append(current.servers, value)
++		case strings.HasPrefix(key, "search domain[") && current.primary:
++			s.search = append(s.search, value)
++		case key == "if_index":
++			if start := strings.IndexByte(value, '('); start >= 0 && strings.HasSuffix(value, ")") {
++				current.iface = value[start+1 : len(value)-1]
++			}
++		case key == "port":
++			port, err := strconv.ParseUint(value, 10, 16)
++			if err != nil || port == 0 {
++				return s, errors.New("invalid system DNS port")
++			}
++			current.port = value
++		case key == "order":
++			order, err := strconv.Atoi(value)
++			if err != nil {
++				return s, err
++			}
++			current.order = order
++		case key == "options":
++			for _, option := range strings.Fields(value) {
++				if option == "mdns" {
++					current.mdns = true
++				}
++			}
++		}
++	}
++	if err := scanner.Err(); err != nil {
++		return s, err
++	}
++	if len(s.resolvers) == 0 {
++		return s, errors.New("macOS reports no DNS resolvers")
++	}
++	return s, nil
++}
+diff --git a/dns/direct_system_darwin.go b/dns/direct_system_darwin.go
+new file mode 100644
+index 0000000..facfda1
+--- /dev/null
++++ b/dns/direct_system_darwin.go
+@@ -0,0 +1,99 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"os/exec"
++	"strings"
++	"syscall"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++// scutil reads macOS's live DNS configuration, including supplemental domain
++// resolvers and interface scopes, unlike /etc/resolv.conf. No shell is involved.
++func readSystemDNSSnapshot(ctx context.Context) (systemDNSSnapshot, error) {
++	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
++	defer cancel()
++	dns, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--dns").Output()
++	if err != nil {
++		return systemDNSSnapshot{}, err
++	}
++	route, err := exec.CommandContext(ctx, "/sbin/route", "-n", "get", "default").Output()
++	if err != nil {
++		route, err = exec.CommandContext(ctx, "/sbin/route", "-n", "get", "-inet6", "default").Output()
++	}
++	if err != nil {
++		return systemDNSSnapshot{}, fmt.Errorf("read default network interface: %w", err)
++	}
++	iface := ""
++	for _, line := range strings.Split(string(route), "\n") {
++		fields := strings.Fields(line)
++		if len(fields) == 2 && fields[0] == "interface:" {
++			iface = fields[1]
++		}
++	}
++	if iface == "" {
++		return systemDNSSnapshot{}, errors.New("missing default network interface")
++	}
++	snapshot, err := parseSystemDNS(string(dns), iface)
++	if err != nil {
++		return snapshot, err
++	}
++	// Include the route (gateway) and interface addresses for DHCP/network changes
++	// that keep the same DNS servers and interface name.
++	snapshot.key = string(dns) + string(route)
++	interfaces, err := net.Interfaces()
++	if err != nil {
++		return snapshot, err
++	}
++	for _, iface := range interfaces {
++		addresses, err := iface.Addrs()
++		if err != nil {
++			return snapshot, err
++		}
++		snapshot.key += fmt.Sprint(iface.Index, iface.Name, iface.Flags, addresses)
++		for _, address := range addresses {
++			if prefix, err := netip.ParsePrefix(address.String()); err == nil {
++				snapshot.localAddresses = append(snapshot.localAddresses, prefix.Addr())
++			}
++		}
++	}
++	return snapshot, nil
++}
++
++func systemDNSControl(ifaceName string) (func(string, string, syscall.RawConn) error, error) {
++	iface, err := net.InterfaceByName(ifaceName)
++	if err != nil {
++		return nil, err
++	}
++	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
++		return nil, fmt.Errorf("unsafe DNS interface %s", ifaceName)
++	}
++	return func(network, _ string, raw syscall.RawConn) error {
++		var bindErr error
++		err := raw.Control(func(fd uintptr) {
++			if strings.HasSuffix(network, "6") {
++				bindErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF, iface.Index)
++			} else {
++				bindErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, iface.Index)
++			}
++		})
++		if err != nil {
++			return err
++		}
++		return bindErr // never retry without the binding
++	}, nil
++}
++
++func dialSystemDNS(ctx context.Context, network, address, iface string) (net.Conn, error) {
++	control, err := systemDNSControl(iface)
++	if err != nil {
++		return nil, err
++	}
++	return (&net.Dialer{Control: control}).DialContext(ctx, network, address)
++}
+diff --git a/dns/direct_system_linux.go b/dns/direct_system_linux.go
+new file mode 100644
+index 0000000..4e99ffe
+--- /dev/null
++++ b/dns/direct_system_linux.go
+@@ -0,0 +1,238 @@
++//go:build linux && !android
++
++package dns
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++	"syscall"
++	"time"
++
++	"github.com/godbus/dbus/v5"
++	"github.com/metacubex/mihomo/component/dialer"
++	D "github.com/miekg/dns"
++	"github.com/sagernet/netlink"
++	"golang.org/x/sys/unix"
++)
++
++func readSystemDNSSnapshot(ctx context.Context) (systemDNSSnapshot, error) {
++	s := systemDNSSnapshot{}
++	if err := ctx.Err(); err != nil {
++		return s, err
++	}
++	// The main table preserves the underlay when TUN policy routing uses its
++	// separate table. Never perform a route lookup by sending a probe packet.
++	routes, err := netlink.RouteListFiltered(netlink.FAMILY_ALL, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
++	if err != nil {
++		return s, err
++	}
++	sort.SliceStable(routes, func(i, j int) bool { return routes[i].Priority < routes[j].Priority })
++	for _, r := range routes {
++		s.key += fmt.Sprint(r.LinkIndex, r.Dst, r.Gw, r.Priority, r.Table)
++		if r.Type != unix.RTN_UNICAST {
++			continue
++		}
++		if r.Dst != nil {
++			ones, _ := r.Dst.Mask.Size()
++			if ones != 0 {
++				continue
++			}
++		}
++		iface, e := net.InterfaceByIndex(r.LinkIndex)
++		if e != nil {
++			return s, e
++		}
++		if iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0 && s.defaultInterface == "" {
++			s.defaultInterface = iface.Name
++		}
++	}
++	if s.defaultInterface == "" {
++		return s, errors.New("Linux has no usable main-table default route")
++	}
++	data, err := os.ReadFile("/etc/resolv.conf")
++	if err != nil {
++		return s, err
++	}
++	config, err := D.ClientConfigFromReader(bytes.NewReader(data))
++	if err != nil {
++		return s, err
++	}
++	path, _ := filepath.EvalSymlinks("/etc/resolv.conf")
++	resolved := strings.HasPrefix(path, "/run/systemd/resolve/")
++	for _, server := range config.Servers {
++		if server == "127.0.0.53" || server == "127.0.0.54" {
++			resolved = true
++		}
++	}
++	if resolved {
++		s, err = readResolvedSnapshot(ctx, s)
++		if err != nil {
++			return s, fmt.Errorf("read systemd-resolved upstream configuration: %w", err)
++		}
++	} else {
++		if len(config.Servers) == 0 {
++			return s, errors.New("resolv.conf contains no nameservers; refusing public DNS fallback")
++		}
++		s.search = config.Search
++		s.resolvers = []systemDNSRoute{{servers: config.Servers, iface: s.defaultInterface, port: config.Port, primary: true}}
++		s.key += string(data)
++	}
++	return addSystemNetworkIdentity(s)
++}
++
++type resolvedServer struct {
++	Index   int32
++	Family  int32
++	Address []byte
++}
++type resolvedDomain struct {
++	Index     int32
++	Name      string
++	RouteOnly bool
++}
++
++func resolvedProperties(ctx context.Context, conn *dbus.Conn, path dbus.ObjectPath, iface string) (map[string]dbus.Variant, error) {
++	var p map[string]dbus.Variant
++	err := conn.Object("org.freedesktop.resolve1", path).CallWithContext(ctx, "org.freedesktop.DBus.Properties.GetAll", 0, iface).Store(&p)
++	return p, err
++}
++
++func readResolvedSnapshot(ctx context.Context, s systemDNSSnapshot) (systemDNSSnapshot, error) {
++	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
++	defer cancel()
++	conn, err := dbus.ConnectSystemBus()
++	if err != nil {
++		return s, err
++	}
++	defer conn.Close()
++	props, err := resolvedProperties(ctx, conn, "/org/freedesktop/resolve1", "org.freedesktop.resolve1.Manager")
++	if err != nil {
++		return s, err
++	}
++	var servers []resolvedServer
++	var domains []resolvedDomain
++	if err := dbus.Store([]interface{}{props["DNS"].Value()}, &servers); err != nil {
++		return s, err
++	}
++	if err := dbus.Store([]interface{}{props["Domains"].Value()}, &domains); err != nil {
++		return s, err
++	}
++	if len(servers) == 0 {
++		return s, errors.New("systemd-resolved has no configured upstream; compiled-in fallback is not system configuration")
++	}
++	grouped := map[int32][]string{}
++	var order []int32
++	for _, server := range servers {
++		ip, ok := netip.AddrFromSlice(server.Address)
++		if !ok {
++			return s, errors.New("invalid systemd DNS address")
++		}
++		if _, ok := grouped[server.Index]; !ok {
++			order = append(order, server.Index)
++		}
++		grouped[server.Index] = append(grouped[server.Index], ip.String())
++	}
++	for _, index := range order {
++		p := props
++		iface := s.defaultInterface
++		defaultRoute := index == 0
++		if index != 0 {
++			device, err := net.InterfaceByIndex(int(index))
++			if err != nil {
++				return s, err
++			}
++			iface = device.Name
++			var path dbus.ObjectPath
++			if err := conn.Object("org.freedesktop.resolve1", "/org/freedesktop/resolve1").CallWithContext(ctx, "org.freedesktop.resolve1.Manager.GetLink", 0, index).Store(&path); err != nil {
++				return s, err
++			}
++			p, err = resolvedProperties(ctx, conn, path, "org.freedesktop.resolve1.Link")
++			if err != nil {
++				return s, err
++			}
++			var ok bool
++			defaultRoute, ok = p["DefaultRoute"].Value().(bool)
++			if !ok {
++				return s, errors.New("systemd-resolved does not expose DNS DefaultRoute")
++			}
++		}
++		blocked := ""
++		for _, name := range []string{"DNSOverTLS", "DNSSEC"} {
++			value, ok := p[name].Value().(string)
++			if !ok {
++				return s, fmt.Errorf("systemd-resolved has no %s policy", name)
++			}
++			if value != "no" && value != "" {
++				blocked = "systemd-resolved " + name + "=" + value + " requires a policy-preserving transport; refusing plaintext/validation downgrade"
++			}
++		}
++		route := systemDNSRoute{servers: grouped[index], iface: iface, port: "53", primary: true, unavailable: blocked}
++		if defaultRoute {
++			s.resolvers = append(s.resolvers, route)
++		}
++		for _, domain := range domains {
++			if domain.Index != index {
++				continue
++			}
++			scoped := route
++			scoped.primary = false
++			scoped.domain = strings.Trim(domain.Name, ".")
++			if scoped.domain == "" {
++				scoped.primary = true
++			}
++			s.resolvers = append(s.resolvers, scoped)
++			if !domain.RouteOnly {
++				s.search = append(s.search, domain.Name)
++			}
++		}
++	}
++	if len(s.resolvers) == 0 {
++		return s, errors.New("systemd-resolved reports no applicable DNS routes")
++	}
++	s.key += fmt.Sprint(s.resolvers, s.search)
++	return s, nil
++}
++
++func systemDNSControl(ifaceName string) (func(string, string, syscall.RawConn) error, error) {
++	iface, err := net.InterfaceByName(ifaceName)
++	if err != nil {
++		return nil, err
++	}
++	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
++		return nil, fmt.Errorf("unsafe DNS interface %s", ifaceName)
++	}
++	return func(_, _ string, raw syscall.RawConn) error {
++		var inner error
++		err := raw.Control(func(fd uintptr) {
++			inner = unix.BindToDevice(int(fd), ifaceName)
++			if inner != nil {
++				return
++			}
++			// Same output mark used by the core's existing auto-redirect bypass rules.
++			// Binding alone does not bypass Linux nftables/iptables redirection.
++			if mark := dialer.DefaultRoutingMark.Load(); mark != 0 {
++				inner = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(mark))
++			}
++		})
++		if err != nil {
++			return err
++		}
++		return inner
++	}, nil
++}
++
++func dialSystemDNS(ctx context.Context, network, address, iface string) (net.Conn, error) {
++	control, err := systemDNSControl(iface)
++	if err != nil {
++		return nil, err
++	}
++	return (&net.Dialer{Control: control}).DialContext(ctx, network, address)
++}
+diff --git a/dns/direct_system_linux_test.go b/dns/direct_system_linux_test.go
+new file mode 100644
+index 0000000..a8406ee
+--- /dev/null
++++ b/dns/direct_system_linux_test.go
+@@ -0,0 +1,81 @@
++//go:build linux && !android
++
++package dns
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"os"
++	"syscall"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/dialer"
++	"golang.org/x/sys/unix"
++)
++
++func TestLinuxSystemSnapshot(t *testing.T) {
++	if os.Getenv("MIHOMO_TEST_SYSTEM_DNS") != "1" {
++		t.Skip("opt-in live network configuration test")
++	}
++	s, err := readSystemDNSSnapshot(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if s.defaultInterface == "" || len(s.resolvers) == 0 || s.key == "" {
++		t.Fatalf("incomplete system configuration: %+v", s)
++	}
++	t.Logf("system DNS interface=%s routes=%+v", s.defaultInterface, s.resolvers)
++}
++
++func TestLinuxDNSBindingIncludesBypassMark(t *testing.T) {
++	if os.Geteuid() != 0 {
++		t.Skip("SO_MARK verification requires root or CAP_NET_ADMIN")
++	}
++	interfaces, err := net.Interfaces()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, iface := range interfaces {
++		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
++			continue
++		}
++		addresses, _ := iface.Addrs()
++		for _, address := range addresses {
++			p, err := netip.ParsePrefix(address.String())
++			if err != nil || !p.Addr().Is4() {
++				continue
++			}
++			listener, err := net.ListenPacket("udp4", net.JoinHostPort(p.Addr().String(), "0"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer listener.Close()
++			before := dialer.DefaultRoutingMark.Swap(0x2024)
++			defer dialer.DefaultRoutingMark.Store(before)
++			conn, err := dialSystemDNS(context.Background(), "udp4", listener.LocalAddr().String(), iface.Name)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.Close()
++			raw, err := conn.(syscall.Conn).SyscallConn()
++			if err != nil {
++				t.Fatal(err)
++			}
++			var mark int
++			var bound string
++			var sockErr error
++			err = raw.Control(func(fd uintptr) {
++				mark, sockErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK)
++				if sockErr == nil {
++					bound, sockErr = unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE)
++				}
++			})
++			if err != nil || sockErr != nil || mark != 0x2024 || bound != iface.Name {
++				t.Fatalf("mark=%x interface=%q errors=%v/%v", mark, bound, err, sockErr)
++			}
++			return
++		}
++	}
++	t.Skip("no non-loopback IPv4 interface")
++}
+diff --git a/dns/direct_system_mdns.go b/dns/direct_system_mdns.go
+new file mode 100644
+index 0000000..19d2d44
+--- /dev/null
++++ b/dns/direct_system_mdns.go
+@@ -0,0 +1,66 @@
++//go:build darwin || windows || (linux && !android)
++
++package dns
++
++import (
++	"context"
++	D "github.com/miekg/dns"
++	"net"
++	"strings"
++	"time"
++)
++
++// mDNS uses the system-selected link and port 5353, not a unicast DNS fallback.
++// QU requests unicast replies to our ephemeral port, so no shared daemon socket
++// or system DNS cache is involved. AAAA records can also be queried over IPv4.
++func exchangeSystemMDNS(ctx context.Context, msg *D.Msg, ifaceName string) (*D.Msg, error) {
++	control, err := systemDNSControl(ifaceName)
++	if err != nil {
++		return nil, err
++	}
++	lc := net.ListenConfig{Control: control}
++	conn, err := lc.ListenPacket(ctx, "udp4", "0.0.0.0:0")
++	if err != nil {
++		return nil, err
++	}
++	defer conn.Close()
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++	defer stop()
++	deadline := time.Now().Add(2 * time.Second)
++	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
++		deadline = d
++	}
++	_ = conn.SetDeadline(deadline)
++	query := msg.Copy()
++	query.Id = 0
++	query.RecursionDesired = false
++	query.Question[0].Qclass |= 0x8000
++	wire, err := query.Pack()
++	if err != nil {
++		return nil, err
++	}
++	if _, err = conn.WriteTo(wire, &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}); err != nil {
++		return nil, err
++	}
++	buffer := make([]byte, 65535)
++	for {
++		n, from, err := conn.ReadFrom(buffer)
++		if err != nil {
++			return nil, err
++		}
++		if from.(*net.UDPAddr).Port != 5353 {
++			continue
++		}
++		answer := new(D.Msg)
++		if answer.Unpack(buffer[:n]) != nil || !answer.Response {
++			continue
++		}
++		for _, rr := range answer.Answer {
++			if strings.EqualFold(rr.Header().Name, msg.Question[0].Name) && rr.Header().Rrtype == msg.Question[0].Qtype {
++				answer.Id = msg.Id
++				answer.Question = msg.Question
++				return answer, nil
++			}
++		}
++	}
++}
+diff --git a/dns/direct_system_network.go b/dns/direct_system_network.go
+new file mode 100644
+index 0000000..42ebca2
+--- /dev/null
++++ b/dns/direct_system_network.go
+@@ -0,0 +1,27 @@
++package dns
++
++import (
++	"fmt"
++	"net"
++	"net/netip"
++)
++
++func addSystemNetworkIdentity(s systemDNSSnapshot) (systemDNSSnapshot, error) {
++	interfaces, err := net.Interfaces()
++	if err != nil {
++		return s, err
++	}
++	for _, iface := range interfaces {
++		addresses, err := iface.Addrs()
++		if err != nil {
++			return s, err
++		}
++		s.key += fmt.Sprint(iface.Index, iface.Name, iface.Flags, addresses)
++		for _, address := range addresses {
++			if p, e := netip.ParsePrefix(address.String()); e == nil {
++				s.localAddresses = append(s.localAddresses, p.Addr())
++			}
++		}
++	}
++	return s, nil
++}
+diff --git a/dns/direct_system_other.go b/dns/direct_system_other.go
+new file mode 100644
+index 0000000..28a0976
+--- /dev/null
++++ b/dns/direct_system_other.go
+@@ -0,0 +1,22 @@
++//go:build (!darwin && !windows && !linux) || android
++
++package dns
++
++import (
++	"context"
++	"errors"
++	D "github.com/miekg/dns"
++	"net"
++)
++
++var errDirectSystemPlatform = errors.New("DIRECT system DNS has no safe backend on this operating system")
++
++func readSystemDNSSnapshot(context.Context) (systemDNSSnapshot, error) {
++	return systemDNSSnapshot{}, errDirectSystemPlatform
++}
++func dialSystemDNS(context.Context, string, string, string) (net.Conn, error) {
++	return nil, errDirectSystemPlatform
++}
++func exchangeSystemMDNS(context.Context, *D.Msg, string) (*D.Msg, error) {
++	return nil, errDirectSystemPlatform
++}
+diff --git a/dns/direct_system_test.go b/dns/direct_system_test.go
+new file mode 100644
+index 0000000..9630717
+--- /dev/null
++++ b/dns/direct_system_test.go
+@@ -0,0 +1,220 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++)
++
++const systemFixture = `DNS configuration
++resolver #1
++  search domain[0] : home.test
++  nameserver[0] : 192.0.2.53
++resolver #2
++  domain : corp.test
++  nameserver[0] : 10.1.0.53
++  if_index : 5 (utun9)
++  order : 100200
++resolver #3
++  domain : local
++  options : mdns
++  order : 300000
++DNS configuration (for scoped queries)
++resolver #1
++  nameserver[0] : 198.51.100.53
++  if_index : 8 (en8)
++`
++
++func TestSystemDNSSelection(t *testing.T) {
++	s, err := parseSystemDNS(systemFixture, "en7")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		host, server, iface string
++		mdns                bool
++	}{
++		{"mp.weixin.qq.com.", "192.0.2.53", "en7", false},
++		{"a.corp.test.", "10.1.0.53", "utun9", false},
++		{"notcorp.test.", "192.0.2.53", "en7", false},
++		{"printer.local.", "", "en7", true},
++	} {
++		r, err := s.route(tc.host)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if r.iface != tc.iface || r.mdns != tc.mdns || !tc.mdns && r.servers[0] != tc.server {
++			t.Fatalf("%s: %+v", tc.host, r)
++		}
++	}
++	if len(s.resolvers) != 3 || len(s.search) != 1 {
++		t.Fatalf("bad snapshot: %+v", s)
++	}
++	if _, err := parseSystemDNS("No DNS configuration available", "en7"); err == nil {
++		t.Fatal("accepted missing DNS")
++	}
++}
++
++type countingDNS struct {
++	calls atomic.Int32
++	ip    string
++}
++
++func (c *countingDNS) Address() string  { return "test" }
++func (c *countingDNS) ResetConnection() {}
++func (c *countingDNS) ExchangeContext(_ context.Context, q *D.Msg) (*D.Msg, error) {
++	c.calls.Add(1)
++	answer := new(D.Msg)
++	answer.SetReply(q)
++	rr, _ := D.NewRR(q.Question[0].Name + " 60 IN A " + c.ip)
++	answer.Answer = []D.RR{rr}
++	return answer, nil
++}
++
++func TestDirectSystemCacheIsolationAndNetworkChange(t *testing.T) {
++	ctx := context.Background()
++	snapshot := systemDNSSnapshot{key: "network-a"}
++	r := NewDirectSystemResolver(false, "utun1024").(*directSystemResolver)
++	r.readSnapshot = func(context.Context) (systemDNSSnapshot, error) { return snapshot, nil }
++	configured := &countingDNS{ip: "192.0.2.10"}
++	proxy := &Resolver{main: []dnsClient{configured}, cache: (Config{}).newCache()}
++	if _, err := proxy.LookupIPv4(ctx, "same.example"); err != nil {
++		t.Fatal(err)
++	}
++	rr, _, err := r.get(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	system := &countingDNS{ip: "192.0.2.20"}
++	rr.main = []dnsClient{system}
++	for i := 0; i < 2; i++ {
++		ips, err := r.LookupIPv4(ctx, "same.example")
++		if err != nil || ips[0].String() != "192.0.2.20" {
++			t.Fatalf("ips=%v err=%v", ips, err)
++		}
++	}
++	if system.calls.Load() != 1 || configured.calls.Load() != 1 {
++		t.Fatal("cache miss or cache crossed paths")
++	}
++	snapshot.key = "network-b"
++	next, _, err := r.get(ctx)
++	if err != nil || next == rr {
++		t.Fatal("network reused cache")
++	}
++	next.main = []dnsClient{&countingDNS{ip: "192.0.2.30"}}
++	ips, err := r.LookupIPv4(ctx, "same.example")
++	if err != nil || ips[0].String() != "192.0.2.30" {
++		t.Fatalf("ips=%v err=%v", ips, err)
++	}
++	r.readSnapshot = func(context.Context) (systemDNSSnapshot, error) { return snapshot, errors.New("offline") }
++	if _, err := r.LookupIPv4(ctx, "same.example"); err == nil {
++		t.Fatal("used stale cache after config read failed")
++	}
++}
++
++func TestDirectSystemRejectsLoopAndFallback(t *testing.T) {
++	q := new(D.Msg)
++	q.SetQuestion("example.test.", D.TypeA)
++	for _, tc := range []struct {
++		name, server, iface, tun string
++		local                    []netip.Addr
++	}{
++		{"loopback", "127.0.0.1", "en7", "", nil},
++		{"no servers", "", "en7", "", nil},
++		{"own TUN", "192.0.2.53", "utun1024", "utun1024", nil},
++		{"unknown egress", "192.0.2.53", "", "", nil},
++		{"local listener", "192.0.2.53", "en7", "", []netip.Addr{netip.MustParseAddr("192.0.2.53")}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			route := systemDNSRoute{primary: true, iface: tc.iface}
++			if tc.server != "" {
++				route.servers = []string{tc.server}
++			}
++			client := directSystemClient{snapshot: systemDNSSnapshot{resolvers: []systemDNSRoute{route}, localAddresses: tc.local}, tunDevice: tc.tun}
++			if _, err := client.ExchangeContext(context.Background(), q); err == nil {
++				t.Fatal("unsafe path accepted")
++			}
++		})
++	}
++	if _, err := dialSystemDNS(context.Background(), "udp", "192.0.2.53:53", "missing-interface-xyz"); err == nil {
++		t.Fatal("binding failure silently fell back")
++	}
++}
++
++func TestBoundDNSTCPFallbackAndCancellation(t *testing.T) {
++	// A local LAN endpoint exercises both real bound transports without external DNS.
++	interfaces, err := net.Interfaces()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var name, address string
++	for _, iface := range interfaces {
++		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
++			continue
++		}
++		addrs, _ := iface.Addrs()
++		for _, a := range addrs {
++			p, e := netip.ParsePrefix(a.String())
++			if e == nil && p.Addr().Is4() && !p.Addr().IsLinkLocalUnicast() {
++				name, address = iface.Name, p.Addr().String()
++				break
++			}
++		}
++		if name != "" {
++			break
++		}
++	}
++	if name == "" {
++		t.Skip("no active IPv4 interface")
++	}
++	tcp, err := net.Listen("tcp4", net.JoinHostPort(address, "0"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	udp, err := net.ListenPacket("udp4", tcp.Addr().String())
++	if err != nil {
++		tcp.Close()
++		t.Fatal(err)
++	}
++	var tcpCalls, udpCalls atomic.Int32
++	handler := D.HandlerFunc(func(w D.ResponseWriter, q *D.Msg) {
++		m := new(D.Msg)
++		m.SetReply(q)
++		if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
++			udpCalls.Add(1)
++			m.Truncated = true
++		} else {
++			tcpCalls.Add(1)
++			rr, _ := D.NewRR("bound.example. 60 IN A 192.0.2.80")
++			m.Answer = []D.RR{rr}
++		}
++		_ = w.WriteMsg(m)
++	})
++	tcpServer := &D.Server{Listener: tcp, Handler: handler}
++	udpServer := &D.Server{PacketConn: udp, Handler: handler}
++	go tcpServer.ActivateAndServe()
++	go udpServer.ActivateAndServe()
++	defer tcpServer.Shutdown()
++	defer udpServer.Shutdown()
++	q := new(D.Msg)
++	q.SetQuestion("bound.example.", D.TypeA)
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	answer, err := exchangeBoundDNS(ctx, q, tcp.Addr().String(), name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if answer.Truncated || len(answer.Answer) != 1 || tcpCalls.Load() != 1 || udpCalls.Load() != 1 {
++		t.Fatalf("incorrect TCP fallback: %v", answer)
++	}
++	cancel()
++	if _, err := exchangeBoundDNS(ctx, q, tcp.Addr().String(), name); err == nil {
++		t.Fatal("ignored cancellation")
++	}
++}
+diff --git a/dns/direct_system_windows.go b/dns/direct_system_windows.go
+new file mode 100644
+index 0000000..6ac2b5a
+--- /dev/null
++++ b/dns/direct_system_windows.go
+@@ -0,0 +1,285 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"math/bits"
++	"net"
++	"net/netip"
++	"sort"
++	"strings"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++	"golang.org/x/sys/windows/registry"
++)
++
++// The table layout is the Windows SDK MIB_IPFORWARD_ROW2, not a guessed
++// default interface or a hard-coded resolver. Both amd64 and arm64 use this ABI.
++type directWinSockaddr struct {
++	Family uint16
++	Data   [26]byte
++}
++type directWinPrefix struct {
++	Address directWinSockaddr
++	Length  uint8
++	Padding [3]byte
++}
++type directWinRoute struct {
++	LUID                                               uint64
++	Index                                              uint32
++	Prefix                                             directWinPrefix
++	NextHop                                            directWinSockaddr
++	SitePrefix                                         uint8
++	Padding                                            [3]byte
++	ValidLifetime, PreferredLifetime, Metric, Protocol uint32
++	Loopback, Autoconfigure, Publish, Immortal         uint8
++	Age, Origin                                        uint32
++}
++
++func directWindowsRoutes() ([]directWinRoute, error) {
++	if unsafe.Sizeof(directWinRoute{}) != 104 {
++		return nil, errors.New("unsupported Windows route ABI")
++	}
++	dll := windows.NewLazySystemDLL("iphlpapi.dll")
++	var table unsafe.Pointer
++	result, _, _ := dll.NewProc("GetIpForwardTable2").Call(windows.AF_UNSPEC, uintptr(unsafe.Pointer(&table)))
++	if result != 0 {
++		return nil, syscall.Errno(result)
++	}
++	if table == nil {
++		return nil, errors.New("missing Windows route table")
++	}
++	defer dll.NewProc("FreeMibTable").Call(uintptr(table))
++	count := *(*uint32)(table)
++	if count > 100000 {
++		return nil, errors.New("invalid Windows route table size")
++	}
++	return append([]directWinRoute(nil), unsafe.Slice((*directWinRoute)(unsafe.Add(table, 8)), int(count))...), nil
++}
++
++func readSystemDNSSnapshot(ctx context.Context) (systemDNSSnapshot, error) {
++	s := systemDNSSnapshot{}
++	if err := ctx.Err(); err != nil {
++		return s, err
++	}
++	// An opaque OS policy must never be silently downgraded to plain adapter DNS.
++	// Native NRPT/DoH validation is deliberately fail-closed until a transport
++	// preserving those policies can be verified on Windows itself.
++	if err := checkWindowsDNSPolicies(); err != nil {
++		return s, err
++	}
++	adapters, err := adapterAddresses()
++	if err != nil {
++		return s, err
++	}
++	routes, err := directWindowsRoutes()
++	if err != nil {
++		return s, err
++	}
++	type candidate struct {
++		route  systemDNSRoute
++		metric uint64
++		suffix string
++	}
++	var choices []candidate
++	for _, a := range adapters {
++		if a.OperStatus != windows.IfOperStatusUp || a.IfType == 24 {
++			continue
++		}
++		name := windows.UTF16PtrToString(a.FriendlyName)
++		// Only default routes are candidates. The configured DNS is still validated
++		// against our TUN and local addresses before sending any packet.
++		best := uint64(^uint64(0))
++		for _, r := range routes {
++			if r.LUID != a.Luid || r.Prefix.Length != 0 || r.Loopback != 0 {
++				continue
++			}
++			metric := uint64(r.Metric) + uint64(a.Ipv4Metric)
++			if r.Prefix.Address.Family == windows.AF_INET6 {
++				metric = uint64(r.Metric) + uint64(a.Ipv6Metric)
++			}
++			if metric < best {
++				best = metric
++			}
++			s.key += fmt.Sprint(r.Index, r.Prefix, r.NextHop, r.Metric)
++		}
++		if best == ^uint64(0) {
++			continue
++		}
++		c := candidate{route: systemDNSRoute{iface: name, port: "53", primary: true}, metric: best, suffix: windows.UTF16PtrToString(a.DnsSuffix)}
++		for d := a.FirstDnsServerAddress; d != nil; d = d.Next {
++			address, e := d.Address.Sockaddr.Sockaddr()
++			if e != nil {
++				return s, e
++			}
++			var ip netip.Addr
++			switch address := address.(type) {
++			case *syscall.SockaddrInet4:
++				ip = netip.AddrFrom4(address.Addr)
++			case *syscall.SockaddrInet6:
++				ip = netip.AddrFrom16(address.Addr)
++				if netip.MustParsePrefix("fec0::/10").Contains(ip) {
++					continue
++				}
++				if address.ZoneId != 0 {
++					ip = ip.WithZone(name)
++				}
++			default:
++				continue
++			}
++			c.route.servers = append(c.route.servers, ip.String())
++		}
++		if len(c.route.servers) > 0 {
++			choices = append(choices, c)
++		}
++	}
++	if len(choices) == 0 {
++		return s, errors.New("Windows reports no active default-route DNS adapter")
++	}
++	sort.SliceStable(choices, func(i, j int) bool { return choices[i].metric < choices[j].metric })
++	// Windows can race multiple active links. Reimplementing that would silently
++	// mix network scopes. Reject ambiguous equal-cost DNS links instead.
++	if len(choices) > 1 && choices[0].metric == choices[1].metric && choices[0].route.iface != choices[1].route.iface {
++		return s, errors.New("Windows has multiple equal-cost DNS links; safe system DNS selection is ambiguous")
++	}
++	s.defaultInterface = choices[0].route.iface
++	s.resolvers = []systemDNSRoute{choices[0].route}
++	if choices[0].suffix != "" {
++		s.search = []string{choices[0].suffix}
++	}
++	key, e := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters`, registry.QUERY_VALUE)
++	if e == nil {
++		if list, _, e := key.GetStringValue("SearchList"); e == nil && list != "" {
++			s.search = strings.Split(list, ",")
++		}
++		key.Close()
++	} else if !errors.Is(e, registry.ErrNotExist) {
++		return s, e
++	}
++	s.key += fmt.Sprint(s.resolvers, s.search)
++	return addSystemNetworkIdentity(s)
++}
++
++func checkWindowsDNSPolicies() error {
++	// NRPT includes DNSSEC, DirectAccess and per-domain server rules. Refuse the
++	// unsupported policy explicitly rather than leaking a query to adapter DNS.
++	for _, path := range []string{`SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig`, `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`} {
++		k, e := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.READ)
++		if errors.Is(e, registry.ErrNotExist) {
++			continue
++		}
++		if e != nil {
++			return e
++		}
++		names, e := k.ReadSubKeyNames(-1)
++		k.Close()
++		if e != nil {
++			return e
++		}
++		if len(names) > 0 {
++			return errors.New("Windows NRPT is configured; DIRECT cannot safely reproduce that policy yet")
++		}
++	}
++	// Inspect configured encryption, not the OS's built-in list of known public
++	// providers. Access errors are fatal: they are not evidence that DoH is off.
++	for _, path := range []string{`SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters`, `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DohWellKnownServers`, `SOFTWARE\Policies\Microsoft\Windows NT\DNSClient`} {
++		if err := checkWindowsEncryptedDNSKey(path, 0); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func checkWindowsEncryptedDNSKey(path string, depth int) error {
++	if depth > 8 {
++		return errors.New("Windows DNS settings are too deeply nested")
++	}
++	k, e := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.READ)
++	if errors.Is(e, registry.ErrNotExist) {
++		return nil
++	}
++	if e != nil {
++		return e
++	}
++	defer k.Close()
++	values, e := k.ReadValueNames(-1)
++	if e != nil {
++		return e
++	}
++	for _, name := range values {
++		if strings.EqualFold(name, "DohFlags") || strings.EqualFold(name, "AutoUpgrade") || strings.EqualFold(name, "DoHPolicy") || strings.EqualFold(name, "EnableAutoDoh") {
++			value, _, err := k.GetIntegerValue(name)
++			if err != nil {
++				return err
++			}
++			if value != 0 {
++				return fmt.Errorf("Windows encrypted DNS setting %s is active; refusing plaintext downgrade", name)
++			}
++		}
++	}
++	children, e := k.ReadSubKeyNames(-1)
++	if e != nil {
++		return e
++	}
++	for _, child := range children {
++		if err := checkWindowsEncryptedDNSKey(path+`\`+child, depth+1); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func systemDNSControl(ifaceName string) (func(string, string, syscall.RawConn) error, error) {
++	iface, err := net.InterfaceByName(ifaceName)
++	if err != nil {
++		return nil, err
++	}
++	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
++		return nil, fmt.Errorf("unsafe DNS interface %s", ifaceName)
++	}
++	adapters, err := adapterAddresses()
++	if err != nil {
++		return nil, err
++	}
++	var index4, index6 uint32
++	for _, adapter := range adapters {
++		if windows.UTF16PtrToString(adapter.FriendlyName) == ifaceName {
++			index4, index6 = adapter.IfIndex, adapter.Ipv6IfIndex
++			break
++		}
++	}
++	return func(network, _ string, raw syscall.RawConn) error {
++		index := index4
++		if strings.HasSuffix(network, "6") {
++			index = index6
++		}
++		if index == 0 {
++			return fmt.Errorf("no %s interface index for %s", network, ifaceName)
++		}
++		var inner error
++		err := raw.Control(func(fd uintptr) {
++			if strings.HasSuffix(network, "6") {
++				inner = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IPV6, 31, int(index))
++			} else {
++				// IP_UNICAST_IF takes the index in network byte order; IPv6 takes host order.
++				value := int(bits.ReverseBytes32(index))
++				inner = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, 31, value)
++			}
++		})
++		if err != nil {
++			return err
++		}
++		return inner
++	}, nil
++}
++
++func dialSystemDNS(ctx context.Context, network, address, iface string) (net.Conn, error) {
++	control, err := systemDNSControl(iface)
++	if err != nil {
++		return nil, err
++	}
++	return (&net.Dialer{Control: control}).DialContext(ctx, network, address)
++}
+diff --git a/dns/direct_system_windows_test.go b/dns/direct_system_windows_test.go
+new file mode 100644
+index 0000000..c0f910c
+--- /dev/null
++++ b/dns/direct_system_windows_test.go
+@@ -0,0 +1,13 @@
++package dns
++
++import (
++	"testing"
++	"unsafe"
++)
++
++func TestWindowsRouteLayout(t *testing.T) {
++	var r directWinRoute
++	if unsafe.Sizeof(r) != 104 || unsafe.Offsetof(r.Prefix) != 12 || unsafe.Offsetof(r.NextHop) != 44 || unsafe.Offsetof(r.Metric) != 84 || unsafe.Offsetof(r.Age) != 96 {
++		t.Fatal("Windows SDK route ABI mismatch")
++	}
++}
+diff --git a/go.mod b/go.mod
+index 748fd5e..19dbd13 100644
+--- a/go.mod
++++ b/go.mod
+@@ -99,6 +99,7 @@ require (
+ 	github.com/go-ole/go-ole v1.3.0 // indirect
+ 	github.com/gobwas/httphead v0.1.0 // indirect
+ 	github.com/gobwas/pool v0.2.1 // indirect
++	github.com/godbus/dbus/v5 v5.1.0 // indirect
+ 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
+ 	github.com/google/btree v1.1.3 // indirect
+ 	github.com/google/go-cmp v0.6.0 // indirect
+diff --git a/go.sum b/go.sum
+index f1b11ab..648f55c 100644
+--- a/go.sum
++++ b/go.sum
+@@ -56,6 +56,8 @@ github.com/gobwas/pool v0.2.1 h1:xfeeEhW7pwmX8nuLVlqbzVc7udMDrwetjEv+TZIz1og=
+ github.com/gobwas/pool v0.2.1/go.mod h1:q8bcK0KcYlCgd9e7WYLm9LpyS+YeLd8JVDW6WezmKEw=
+ github.com/gobwas/ws v1.4.0 h1:CTaoG1tojrh4ucGPcoJFiAQUAsEWekEWvLy7GsVNqGs=
+ github.com/gobwas/ws v1.4.0/go.mod h1:G3gNqMNtPppf5XUz7O4shetPpcZ1VJ7zt18dlUeakrc=
++github.com/godbus/dbus/v5 v5.1.0 h1:4KLkAxT3aOY8Li4FRJe/KvhoNFFxo0m6fNuFUO8QJUk=
++github.com/godbus/dbus/v5 v5.1.0/go.mod h1:xhWf0FNVPg57R7Z0UbKHbJfkEywrmjJnf7w5xrFpKfA=
+ github.com/gofrs/uuid/v5 v5.4.0 h1:EfbpCTjqMuGyq5ZJwxqzn3Cbr2d0rUZU7v5ycAk/e/0=
+ github.com/gofrs/uuid/v5 v5.4.0/go.mod h1:CDOjlDMVAtN56jqyRUZh58JT31Tiw7/oQyEXZV+9bD8=
+ github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 h1:f+oWsMOmNPc8JmEHVZIycC7hBoQxHH9pNKQORJNozsQ=
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index 796face..8d2cd3e 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -102,7 +102,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
+ 	updateSniffer(cfg.Sniffer)
+ 	updateHosts(cfg.Hosts)
+ 	updateGeneral(cfg.General, true)
+-	updateDNS(cfg.DNS, cfg.General.IPv6)
++	updateDNS(cfg.DNS, cfg.General.IPv6, cfg.General.Tun.Device)
+ 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
+ 	updateListeners(cfg.General, cfg.Listeners, force)
+ 	updateTun(cfg.General) // tun should not care "force"
+@@ -235,7 +235,12 @@ func updateNTP(c *config.NTP) {
+ 	}
+ }
+ 
+-func updateDNS(c *config.DNS, generalIPv6 bool) {
++func updateDNS(c *config.DNS, generalIPv6 bool, tunDevice string) {
++	resolver.DirectSystemResolver = dns.NewDirectSystemResolver(generalIPv6, tunDevice)
++	log.Infoln("[DIRECT-DNS] DIRECT destinations use isolated system DNS; rule matching and proxy DNS remain unchanged")
++	if len(c.DirectNameServer) > 0 || c.DirectFollowPolicy {
++		log.Warnln("[DIRECT-DNS] direct-nameserver and direct-nameserver-follow-policy are overridden for DIRECT; nameserver-policy applies only to the original rule/proxy resolution path")
++	}
+ 	if !c.Enable {
+ 		resolver.DefaultResolver = nil
+ 		resolver.DefaultHostMapper = nil
+diff --git a/tunnel/connection.go b/tunnel/connection.go
+index 3a66a76..51a9e49 100644
+--- a/tunnel/connection.go
++++ b/tunnel/connection.go
+@@ -82,7 +82,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
+ 
+ 		_ = preHandleMetadata(metadata) // error was pre-checked
+ 		metadata = metadata.Pure()
+-		if metadata.Host != "" {
++		if metadata.Host != "" || metadata.DirectDNSHost != "" {
+ 			// TODO: ResolveUDP may take a long time to block the Process loop
+ 			//       but we want keep sequence sending so can't open a new goroutine
+ 			if err := pc.ResolveUDP(s.ctx, metadata); err != nil {
+diff --git a/tunnel/direct_system_test.go b/tunnel/direct_system_test.go
+new file mode 100644
+index 0000000..5610add
+--- /dev/null
++++ b/tunnel/direct_system_test.go
+@@ -0,0 +1,85 @@
++package tunnel
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++	RC "github.com/metacubex/mihomo/rules/common"
++)
++
++type stageResolver struct {
++	resolver.Resolver
++	ip    netip.Addr
++	calls int
++}
++
++type stageProxy struct {
++	C.Proxy
++	name string
++}
++
++func (p stageProxy) Name() string                     { return p.name }
++func (p stageProxy) Type() C.AdapterType              { return C.Direct }
++func (p stageProxy) Unwrap(*C.Metadata, bool) C.Proxy { return nil }
++func (p stageProxy) SupportUDP() bool                 { return true }
++
++func (r *stageResolver) Invalid() bool { return true }
++func (r *stageResolver) LookupIPv4(context.Context, string) ([]netip.Addr, error) {
++	r.calls++
++	return []netip.Addr{r.ip}, nil
++}
++func (r *stageResolver) LookupIP(c context.Context, h string) ([]netip.Addr, error) {
++	return r.LookupIPv4(c, h)
++}
++
++type fakeMapper struct {
++	resolver.Enhancer
++	fake netip.Addr
++}
++
++func (m fakeMapper) MappingEnabled() bool        { return true }
++func (m fakeMapper) IsFakeIP(ip netip.Addr) bool { return ip == m.fake }
++func (m fakeMapper) FindHostByIP(ip netip.Addr) (string, bool) {
++	return "original.example", ip == m.fake
++}
++
++func TestRuleResolutionBeforeDirectResolution(t *testing.T) {
++	oldP, oldRules, oldMode := proxies, rules, mode
++	oldD, oldS, old6, oldMapper := resolver.DefaultResolver, resolver.DirectSystemResolver, resolver.DisableIPv6, resolver.DefaultHostMapper
++	defer func() {
++		proxies, rules, mode = oldP, oldRules, oldMode
++		resolver.DefaultResolver, resolver.DirectSystemResolver, resolver.DisableIPv6, resolver.DefaultHostMapper = oldD, oldS, old6, oldMapper
++	}()
++	ruleDNS := &stageResolver{ip: netip.MustParseAddr("192.0.2.90")}
++	systemDNS := &stageResolver{ip: netip.MustParseAddr("198.51.100.90")}
++	resolver.DefaultResolver, resolver.DirectSystemResolver, resolver.DisableIPv6 = ruleDNS, systemDNS, true
++	ipRule, err := RC.NewIPCIDR("192.0.2.0/24", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++	proxies = map[string]C.Proxy{"DIRECT": stageProxy{name: "DIRECT"}, "OTHER": stageProxy{name: "OTHER"}}
++	rules = []C.Rule{ipRule, RC.NewMatch("OTHER")}
++	mode = Rule
++	fakeIP := netip.MustParseAddr("198.18.0.42")
++	resolver.DefaultHostMapper = fakeMapper{fake: fakeIP}
++	m := &C.Metadata{DstIP: fakeIP, NetWork: C.UDP, Type: C.INNER}
++	if err := preHandleMetadata(m); err != nil {
++		t.Fatal(err)
++	}
++	if m.Host != "original.example" || m.DstIP.IsValid() || m.DNSMode != C.DNSFakeIP {
++		t.Fatalf("fake IP not restored: %+v", m)
++	}
++	selected, matched, err := resolveMetadata(m)
++	if err != nil || selected.Name() != "DIRECT" || matched != ipRule || ruleDNS.calls != 1 || systemDNS.calls != 0 {
++		t.Fatalf("rules changed: selected=%v rule=%v err=%v", selected, matched, err)
++	}
++	// Actual leaf re-resolution is exercised by outbound.TestDirectSystemAtActualLeaf.
++	// This stage must never consult that resolver, even though it returns an IP
++	// which would select a different rule.
++	if m.DstIP != ruleDNS.ip || systemDNS.calls != 0 {
++		t.Fatal("rule stage consulted system DNS")
++	}
++}
+diff --git a/tunnel/dns_dialer.go b/tunnel/dns_dialer.go
+index c409a29..b661945 100644
+--- a/tunnel/dns_dialer.go
++++ b/tunnel/dns_dialer.go
+@@ -34,8 +34,9 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
+ 	var opts []dialer.Option
+ 	var rule C.Rule
+ 	metadata := &C.Metadata{
+-		NetWork: C.TCP,
+-		Type:    C.INNER,
++		NetWork:          C.TCP,
++		Type:             C.INNER,
++		DNSUseConfigured: true,
+ 	}
+ 	err := metadata.SetRemoteAddress(addr) // tcp can resolve host by remote
+ 	if err != nil {
+@@ -134,8 +135,9 @@ func (d *DNSDialer) ListenPacket(ctx context.Context, network, addr string) (net
+ 	proxyName := d.proxyName
+ 	var opts []dialer.Option
+ 	metadata := &C.Metadata{
+-		NetWork: C.UDP,
+-		Type:    C.INNER,
++		NetWork:          C.UDP,
++		Type:             C.INNER,
++		DNSUseConfigured: true,
+ 	}
+ 	err := metadata.SetRemoteAddress(addr)
+ 	if err != nil {

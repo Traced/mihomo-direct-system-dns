@@ -1,0 +1,39 @@
+# Mihomo：最终 DIRECT 使用系统 DNS
+
+自动跟进 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) 正式版，在上游源码上应用自定义补丁，测试通过后发布 macOS、Windows、Linux 的 amd64/arm64 核心包。
+
+- [下载最新发布包](https://github.com/Traced/mihomo-direct-system-dns/releases/latest)
+- [查看自动构建记录](https://github.com/Traced/mihomo-direct-system-dns/actions/workflows/release.yml)
+- [行为、安装方式及平台限制](package/README.md)
+
+## 自动更新流程
+
+每小时第 7、22、37、52 分钟检查一次官方最新稳定 Release，忽略草稿、Alpha 和预发布。GitHub 调度可能延迟。也可在 Actions → Follow upstream and release → Run workflow 手动运行；不填写版本即检查最新版。
+
+1. 下载官方 tag 并记录实际 commit；严格应用 `patches/direct-system-dns.patch`，冲突立即失败。
+2. 在原生 Linux、macOS、Windows 云端 runner 运行回归测试、竞态检测和全主模块 go vet。
+3. 关键测试必须实际通过，不能因改名、删除、跳过而放行。Linux 另以 root 验证 DNS socket 的接口绑定与 TUN 绕过 mark。
+4. 每个平台构建 amd64/arm64；原生架构运行核心版本/配置检查，另一架构编译核心及关键测试代码。
+5. 等待所有系统成功，核对源码身份和六个包，生成 SHA256SUMS，上传发布草稿并核验远端摘要，最后才公开 Release。
+
+任何一步失败都不会发布新的正式包。已发布版本不覆盖；可在 Actions 查看失败日志，修复后重跑。半途上传的草稿可安全续传。不会自动替换用户电脑上的核心。
+
+## 维护补丁
+
+`config.json` 记录补丁基线、补丁修订号与固定 Go 工具链。原始基线为官方 v1.19.34。源码更新可能改变行为，补丁无冲突并不能代替回归测试和实机验收。
+
+更新补丁或工具链时增加 `patch_revision`，得到如 `v1.19.34-direct-system-dns.3` 的新版本。不要重写已发布版本。遇到上游冲突，在该上游版本重新适配补丁，保留各项行为回归，再手动启动工作流验证。
+
+源码资产 `source.tar.gz` 是该次真实应用补丁后的完整源码。GitHub 自动生成的 “Source code” 压缩包则只包含本自动化仓库，二者用途不同。
+
+当前自动化测试范围：`dns`、`adapter/outbound`、`adapter/outboundgroup`、`tunnel`、`config`、`hub/executor`、`constant`、`component/proxydialer`、`component/resolver`、`component/fakeip`；另对整个主模块运行 go vet。未运行全部上游协议互操作测试、微信或现场 TUN 验收，详见发布包 README。
+
+每 28 天或上游版本变化时，将实际检查到的版本写入 `.github/upstream-status.json`，记录检查状态并维持公开仓库活动，避免定时工作流因长期无仓库活动被停用。工作流仅使用 GitHub 自带短期 GITHUB_TOKEN，不需要个人令牌、订阅、聊天数据或本机配置。
+
+## 本地验证自动发布门槛
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+完整运行可按 `.github/workflows/release.yml` 的步骤执行。`_work/` 是临时源码/构建目录，不提交到仓库。版权及再分发遵循上游 GPL-3.0，见 LICENSE。

@@ -1,0 +1,155 @@
+name: Follow upstream and release
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Official stable tag (empty = latest)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      needed: ${{ steps.discover.outputs.needed }}
+      upstream_tag: ${{ steps.discover.outputs.upstream_tag }}
+      version: ${{ steps.discover.outputs.version }}
+      go_version: ${{ steps.discover.outputs.go_version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test release safeguards
+        run: python3 -m unittest discover -s tests -v
+      - name: Find latest stable release
+        id: discover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+        run: python3 scripts/release.py discover --tag "$REQUESTED_TAG"
+      - name: Fetch exact upstream tag and apply patch
+        if: steps.discover.outputs.needed == 'true'
+        run: python3 scripts/release.py prepare
+      - name: Save prepared source
+        if: steps.discover.outputs.needed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: prepared-source
+          path: _work/release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  test-and-build:
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux
+          - runner: macos-15
+            platform: darwin
+          - runner: windows-2025
+            platform: windows
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prepared-source
+          path: _work/release
+      - name: Extract prepared source
+        run: tar -xzf _work/release/source.tar.gz -C _work
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ needs.prepare.outputs.go_version }}
+          cache-dependency-path: _work/source/go.sum
+      - name: Native tests, mandatory regressions, race detection and vet
+        run: python scripts/release.py test --platform '${{ matrix.platform }}'
+      - name: Build both CPU architectures and run native smoke tests
+        run: python scripts/release.py build --platform '${{ matrix.platform }}'
+      - name: Save tested packages and reports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-${{ matrix.platform }}
+          path: |
+            _work/release/mihomo-*
+            _work/release/tests-*.jsonl
+            _work/release/test-report-*.json
+            _work/release/race-*.txt
+            _work/release/smoke-*.txt
+            _work/release/linux-binding.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Preserve failure logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: failure-${{ matrix.platform }}
+          path: |
+            _work/release/tests-*.jsonl
+            _work/release/race-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  publish:
+    needs: [prepare, test-and-build]
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prepared-source
+          path: _work/release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: verified-*
+          merge-multiple: true
+          path: _work/release
+      - name: Require all reports and six packages, then write checksums
+        run: python3 scripts/release.py assemble
+      - name: Upload draft, verify uploaded assets, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py publish
+
+  record-upstream-check:
+    needs: prepare
+    if: needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Record actual upstream check at most monthly (or when version changes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+        run: python3 scripts/release.py heartbeat --tag "$UPSTREAM_TAG"

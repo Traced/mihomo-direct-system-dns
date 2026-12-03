@@ -1,0 +1,8 @@
+{
+  "upstream": "MetaCubeX/mihomo",
+  "base_tag": "v1.19.34",
+  "base_commit": "0455d0d28c4526937380505153e65a843d8612e8",
+  "patch_revision": 2,
+  "go_version": "1.27.1",
+  "patch": "patches/direct-system-dns.patch"
+}

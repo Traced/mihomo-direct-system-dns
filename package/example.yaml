@@ -1,0 +1,20 @@
+# No new option is needed. This example uses separate ports; TUN stays disabled.
+mixed-port: 20910
+allow-lan: false
+mode: rule
+log-level: debug
+ipv6: true
+dns:
+  enable: true
+  listen: 127.0.0.1:2055
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  # Rule/proxy resolution only; final DIRECT uses system DNS.
+  nameserver:
+    - https://dns.alidns.com/dns-query
+proxy-groups:
+  - name: Direct via group
+    type: select
+    proxies: [DIRECT]
+rules:
+  - MATCH,Direct via group
