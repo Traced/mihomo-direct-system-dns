@@ -5,6 +5,7 @@
 - [下载最新发布包](https://github.com/Traced/mihomo-direct-system-dns/releases/latest)
 - [查看自动构建记录](https://github.com/Traced/mihomo-direct-system-dns/actions/workflows/release.yml)
 - [行为、安装方式及平台限制](package/README.md)
+- [首次部署补充检查与上游测试限制](validation/initial-checks.md)
 
 ## 自动更新流程
 
