@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("release", Path(__file__).resolve().parents[1] / "scripts/release.py")
 release = importlib.util.module_from_spec(spec)
@@ -84,6 +85,44 @@ class ReleaseGates(unittest.TestCase):
             release.write_json(report_path, report)
             with self.assertRaises(ValueError):
                 release.validate_reports(path)
+
+    def test_failed_gate_never_calls_github(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(release, "RELEASE", Path(tmp)), patch.object(release, "api") as api:
+            with self.assertRaises(FileNotFoundError):
+                release.publish()
+            api.assert_not_called()
+
+    def test_upload_failure_keeps_release_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            self.fixture(path)
+            (path / "RELEASE-NOTES.md").write_text("fixture")
+            (path / "SHA256SUMS").write_text("".join(f"{release.sha(p)}  {p.name}\n" for p in path.iterdir()))
+            commands = []
+
+            def run(args, *unused, **kwargs):
+                commands.append(args)
+                if args[:3] == ["gh", "release", "upload"]:
+                    raise RuntimeError("simulated failed upload")
+                return ""
+
+            with patch.object(release, "RELEASE", path), patch.object(release, "api", return_value=None), patch.object(release, "run", side_effect=run), patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
+                with self.assertRaisesRegex(RuntimeError, "failed upload"):
+                    release.publish()
+            self.assertTrue(any("--draft" in c for c in commands))
+            self.assertFalse(any("--draft=false" in c for c in commands))
+
+    def test_wrong_uploaded_digest_keeps_release_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            self.fixture(path)
+            (path / "RELEASE-NOTES.md").write_text("fixture")
+            (path / "SHA256SUMS").write_text("".join(f"{release.sha(p)}  {p.name}\n" for p in path.iterdir()))
+            assets = [{"name": p.name, "size": p.stat().st_size, "digest": "sha256:wrong"} for p in path.iterdir()]
+            with patch.object(release, "RELEASE", path), patch.object(release, "api", side_effect=[None, {"assets": assets}]), patch.object(release, "run") as run, patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
+                with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                    release.publish()
+                self.assertFalse(any("--draft=false" in c.args[0] for c in run.call_args_list))
 
 
 if __name__ == "__main__":
