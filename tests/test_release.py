@@ -20,6 +20,19 @@ def events(platform):
 
 
 class ReleaseGates(unittest.TestCase):
+    def test_draft_is_found_when_tag_endpoint_returns_404(self):
+        draft = {"id": 123, "draft": True, "tag_name": "v1.19.34-direct-system-dns.2"}
+        first_page = [{"tag_name": f"older-{i}"} for i in range(100)]
+        with patch.object(release, "api", side_effect=[None, first_page, [draft]]) as api:
+            self.assertEqual(release.find_release("fixture/repo", draft["tag_name"]), draft)
+            self.assertIn("page=2", api.call_args.args[0])
+
+    def test_ambiguous_drafts_are_rejected(self):
+        draft = {"id": 123, "draft": True, "tag_name": "v1.19.34-direct-system-dns.2"}
+        with patch.object(release, "api", side_effect=[None, [draft, dict(draft, id=124)]]):
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                release.find_release("fixture/repo", draft["tag_name"])
+
     def test_only_stable_version_tags(self):
         self.assertEqual(release.stable_tag("v1.19.34"), "v1.19.34")
         for tag in ("Alpha", "v1.2.3-rc1", "--upload", "v1.2.3\nboom", "../main"):
@@ -106,7 +119,8 @@ class ReleaseGates(unittest.TestCase):
                     raise RuntimeError("simulated failed upload")
                 return ""
 
-            with patch.object(release, "RELEASE", path), patch.object(release, "api", return_value=None), patch.object(release, "run", side_effect=run), patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
+            draft = {"id": 123, "draft": True}
+            with patch.object(release, "RELEASE", path), patch.object(release, "find_release", side_effect=[None, draft]), patch.object(release, "run", side_effect=run), patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
                 with self.assertRaisesRegex(RuntimeError, "failed upload"):
                     release.publish()
             self.assertTrue(any("--draft" in c for c in commands))
@@ -119,10 +133,25 @@ class ReleaseGates(unittest.TestCase):
             (path / "RELEASE-NOTES.md").write_text("fixture")
             (path / "SHA256SUMS").write_text("".join(f"{release.sha(p)}  {p.name}\n" for p in path.iterdir()))
             assets = [{"name": p.name, "size": p.stat().st_size, "digest": "sha256:wrong"} for p in path.iterdir()]
-            with patch.object(release, "RELEASE", path), patch.object(release, "api", side_effect=[None, {"assets": assets}]), patch.object(release, "run") as run, patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
+            draft = {"id": 123, "draft": True}
+            with patch.object(release, "RELEASE", path), patch.object(release, "find_release", return_value=draft), patch.object(release, "api", return_value={"assets": assets}), patch.object(release, "run") as run, patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
                 with self.assertRaisesRegex(ValueError, "digest mismatch"):
                     release.publish()
                 self.assertFalse(any("--draft=false" in c.args[0] for c in run.call_args_list))
+
+    def test_existing_draft_uses_numeric_id_and_publishes_after_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            self.fixture(path)
+            (path / "RELEASE-NOTES.md").write_text("fixture")
+            (path / "SHA256SUMS").write_text("".join(f"{release.sha(p)}  {p.name}\n" for p in path.iterdir()))
+            assets = [{"name": p.name, "size": p.stat().st_size, "digest": "sha256:" + release.sha(p)} for p in path.iterdir()]
+            draft = {"id": 123, "draft": True}
+            with patch.object(release, "RELEASE", path), patch.object(release, "find_release", return_value=draft), patch.object(release, "api", side_effect=[{"assets": assets}, None]) as api, patch.object(release, "run") as run, patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
+                release.publish()
+                self.assertEqual(api.call_args_list[0].args[0], "repos/fixture/repo/releases/123")
+                self.assertFalse(any(c.args[0][:3] == ["gh", "release", "create"] for c in run.call_args_list))
+                self.assertIn("--draft=false", run.call_args_list[-1].args[0])
 
 
 if __name__ == "__main__":

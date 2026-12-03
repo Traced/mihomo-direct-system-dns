@@ -63,6 +63,24 @@ def stable_tag(tag):
     return tag
 
 
+def find_release(repo, version):
+    # The by-tag endpoint can return 404 for an unpublished draft. Listing
+    # releases with write credentials includes drafts; retain its numeric ID.
+    found = api(f"repos/{repo}/releases/tags/{version}", missing_ok=True)
+    if found is not None:
+        return found
+    matches, page = [], 1
+    while True:
+        releases = api(f"repos/{repo}/releases?per_page=100&page={page}")
+        matches.extend(r for r in releases if r["tag_name"] == version)
+        if len(releases) < 100:
+            break
+        page += 1
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous releases for {version}; refusing to modify them")
+    return matches[0] if matches else None
+
+
 def output(**values):
     print(json.dumps(values, ensure_ascii=False))
     if os.getenv("GITHUB_OUTPUT"):
@@ -81,7 +99,7 @@ def discover(tag):
     custom = f"{tag}-direct-system-dns.{CONFIG['patch_revision']}"
     patch_sha = sha(ROOT / CONFIG["patch"])
     repo = os.environ["GITHUB_REPOSITORY"]
-    existing = api(f"repos/{repo}/releases/tags/{custom}", missing_ok=True)
+    existing = find_release(repo, custom)
     needed = existing is None or existing["draft"]
     if not needed:
         meta_asset = next(a for a in existing["assets"] if a["name"] == "BUILD-METADATA.json")
@@ -286,7 +304,7 @@ def publish():
         digest, name = line.split("  ", 1)
         if Path(name).name != name or sha(RELEASE / name) != digest:
             raise ValueError("Release checksum mismatch")
-    existing = api(f"repos/{repo}/releases/tags/{version}", missing_ok=True)
+    existing = find_release(repo, version)
     if existing and not existing["draft"]:
         raise ValueError("Refusing to modify an already published release")
     if existing is None:
@@ -294,9 +312,12 @@ def publish():
              os.environ["GITHUB_SHA"], "--title", version, "--notes-file", str(RELEASE / "RELEASE-NOTES.md")])
     else:
         run(["gh", "release", "edit", version, "--repo", repo, "--notes-file", str(RELEASE / "RELEASE-NOTES.md")])
+    draft = existing or find_release(repo, version)
+    if draft is None or not draft["draft"]:
+        raise ValueError("Expected an unpublished release draft")
     files = sorted(p for p in RELEASE.iterdir() if p.is_file())
     run(["gh", "release", "upload", version, "--repo", repo, "--clobber", *map(str, files)])
-    uploaded = api(f"repos/{repo}/releases/tags/{version}")
+    uploaded = api(f"repos/{repo}/releases/{draft['id']}")
     assets = {a["name"]: a for a in uploaded["assets"]}
     if set(assets) != {p.name for p in files}:
         raise ValueError("Uploaded asset set differs from the verified build")
