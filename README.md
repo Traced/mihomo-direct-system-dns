@@ -7,6 +7,8 @@
 - [行为、安装方式及平台限制](package/README.md)
 - [首次部署补充检查与上游测试限制](validation/initial-checks.md)
 
+已向官方提交 [PR #3561](https://github.com/MetaCubeX/mihomo/pull/3561)，包含实现、动机、配置优先级变化和平台限制。提案基于官方 `Alpha` 分支，目前为草稿，尚未合并；本仓库继续独立跟进官方稳定 Release。
+
 ## 自动更新流程
 
 每小时第 7、22、37、52 分钟检查一次官方最新稳定 Release，忽略草稿、Alpha 和预发布。GitHub 调度可能延迟。也可在 Actions → Follow upstream and release → Run workflow 手动运行；不填写版本即检查最新版。
