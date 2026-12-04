@@ -13,6 +13,8 @@
 
 每小时第 7、22、37、52 分钟检查一次官方最新稳定 Release，忽略草稿、Alpha 和预发布。GitHub 调度可能延迟。也可在 Actions → Follow upstream and release → Run workflow 手动运行；不填写版本即检查最新版。
 
+手动运行时可勾选 `verify_only`，对已发布版本重新测试、编译和核验附件清单，不重新发布或覆盖现有下载包。
+
 1. 下载官方 tag 并记录实际 commit；严格应用 `patches/direct-system-dns.patch`，冲突立即失败。
 2. 在原生 Linux、macOS、Windows 云端 runner 运行回归测试、竞态检测和全主模块 go vet。
 3. 关键测试必须实际通过，不能因改名、删除、跳过而放行。Linux 另以 root 验证 DNS socket 的接口绑定与 TUN 绕过 mark。
@@ -28,6 +30,8 @@
 更新补丁或工具链时增加 `patch_revision`，得到如 `v1.19.34-direct-system-dns.3` 的新版本。不要重写已发布版本。遇到上游冲突，在该上游版本重新适配补丁，保留各项行为回归，再手动启动工作流验证。
 
 源码资产 `source.tar.gz` 是该次真实应用补丁后的完整源码。GitHub 自动生成的 “Source code” 压缩包则只包含本自动化仓库，二者用途不同。
+
+Release 下载列表仅包含六个核心包、`SHA256SUMS` 和 `source.tar.gz`。测试仍是发布前的强制检查，日志及报告保留在对应 Actions 运行的构建产物中（保留 14 天），不作为 Release 附件上传。安装说明保留在仓库和核心包内，构建身份保留在源码、核心包以及发布说明的元数据中。
 
 当前自动化测试范围：`dns`、`adapter/outbound`、`adapter/outboundgroup`、`tunnel`、`config`、`hub/executor`、`constant`、`component/proxydialer`、`component/resolver`、`component/fakeip`；另对整个主模块运行 go vet。未运行全部上游协议互操作测试、微信或现场 TUN 验收，详见发布包 README。
 

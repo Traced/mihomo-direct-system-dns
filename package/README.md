@@ -24,7 +24,7 @@ macOS 包未做 Apple 公证，客户端安装方式可能需要管理员认证�
 - Linux：读取 resolv.conf，或通过 D-Bus 获取 systemd-resolved 上游与域名路由。绑定接口及核心输出 mark；云端额外验证 SO_BINDTODEVICE/SO_MARK。systemd-resolved 的 DoT/DNSSEC 策略和未知本机转发器明确拒绝，完整 TUN/nftables 现场场景未自动验收。
 - 其他系统不在本仓库发布范围内。网络绑定失败或没有安全系统 DNS 后端时明确失败，不静默改用代理 DNS。
 
-每个 Release 附完整对应源码、补丁、构建身份与三个系统测试报告。报告列出跳过项；关键 DIRECT/代理/缓存/fake-ip/规则回归测试必须通过。另一个 CPU 架构交叉编译并编译测试代码，不能标作两种架构均已原生运行。
+每个 Release 提供六个核心包、SHA256SUMS 和完整对应源码。构建身份包含在源码与核心包内，补丁保留在仓库；三个系统的测试日志和报告保留在对应 Actions 运行的构建产物中（保留 14 天），不再作为 Release 附件。报告列出跳过项；关键 DIRECT/代理/缓存/fake-ip/规则回归测试必须通过。另一个 CPU 架构交叉编译并编译测试代码，不能标作两种架构均已原生运行。
 
 上游：https://github.com/MetaCubeX/mihomo
 

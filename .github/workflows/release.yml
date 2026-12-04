@@ -9,6 +9,11 @@ on:
         description: 'Official stable tag (empty = latest)'
         required: false
         type: string
+      verify_only:
+        description: 'Rebuild and test even if released; do not publish or replace release assets'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,13 +42,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
         run: python3 scripts/release.py discover --tag "$REQUESTED_TAG"
       - name: Fetch exact upstream tag and apply patch
         if: steps.discover.outputs.needed == 'true'
         run: python3 scripts/release.py prepare
       - name: Save prepared source
         if: steps.discover.outputs.needed == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: prepared-source
           path: _work/release/*
@@ -72,7 +78,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (Node 24)
         with:
           name: prepared-source
           path: _work/release
@@ -87,7 +93,7 @@ jobs:
       - name: Build both CPU architectures and run native smoke tests
         run: python scripts/release.py build --platform '${{ matrix.platform }}'
       - name: Save tested packages and reports
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: verified-${{ matrix.platform }}
           path: |
@@ -101,7 +107,7 @@ jobs:
           retention-days: 14
       - name: Preserve failure logs
         if: failure() || cancelled()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (Node 24)
         with:
           name: failure-${{ matrix.platform }}
           path: |
@@ -121,11 +127,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (Node 24)
         with:
           name: prepared-source
           path: _work/release
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (Node 24)
         with:
           pattern: verified-*
           merge-multiple: true
@@ -133,6 +139,7 @@ jobs:
       - name: Require all reports and six packages, then write checksums
         run: python3 scripts/release.py assemble
       - name: Upload draft, verify uploaded assets, publish
+        if: inputs.verify_only != true
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release.py publish

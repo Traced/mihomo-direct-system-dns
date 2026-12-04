@@ -20,6 +20,71 @@ def events(platform):
 
 
 class ReleaseGates(unittest.TestCase):
+    def test_compact_assets_and_checksums_exclude_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            identity = self.fixture(path)
+            (path / "race-linux.txt").write_text("internal log")
+            with patch.object(release, "RELEASE", path):
+                release.assemble()
+            files = release.public_files(path, identity)
+            self.assertEqual(len(files), 7)
+            self.assertIn("source.tar.gz", {p.name for p in files})
+            manifest = (path / "SHA256SUMS").read_text()
+            self.assertEqual(len(manifest.splitlines()), 7)
+            self.assertNotIn("test", manifest)
+            self.assertNotIn("race", manifest)
+            self.assertNotIn("METADATA", manifest)
+            self.assertTrue((path / "tests-linux.jsonl").is_file())
+
+    def test_compact_release_keeps_build_identity_without_metadata_asset(self):
+        identity = {"custom_version": "v1.19.34-direct-system-dns.2", "upstream_tag": "v1.19.34",
+                    "patch_sha256": "digest", "go_version": "1.27.1"}
+        record = {"tag_name": identity["custom_version"], "assets": [],
+                  "body": release.release_notes(identity, "123")}
+        with patch.object(release, "run") as run:
+            self.assertEqual(release.published_metadata("fixture/repo", record), identity)
+            run.assert_not_called()
+        record["tag_name"] = "wrong-version"
+        with self.assertRaises(ValueError):
+            release.published_metadata("fixture/repo", record)
+
+    def test_legacy_release_metadata_is_still_supported(self):
+        identity = {"custom_version": "v1.19.34-direct-system-dns.2"}
+        record = {"tag_name": identity["custom_version"], "assets": [{"name": "BUILD-METADATA.json", "id": 1}]}
+        with patch.object(release, "run", return_value=json.dumps(identity)):
+            self.assertEqual(release.published_metadata("fixture/repo", record), identity)
+        with self.assertRaisesRegex(ValueError, "no build identity"):
+            release.published_metadata("fixture/repo", {"tag_name": identity["custom_version"], "assets": []})
+
+    def test_verify_only_rebuilds_existing_release_without_bypassing_identity(self):
+        identity = {"custom_version": "v1.19.34-direct-system-dns.2", "upstream_tag": "v1.19.34",
+                    "patch_sha256": release.sha(release.ROOT / release.CONFIG["patch"]),
+                    "go_version": release.CONFIG["go_version"]}
+        upstream = {"tag_name": "v1.19.34", "draft": False, "prerelease": False, "id": 1, "published_at": "date"}
+        existing = {"tag_name": identity["custom_version"], "draft": False, "assets": [],
+                    "body": release.release_notes(identity, "123")}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(release, "WORK", Path(tmp)), patch.object(release, "api", return_value=upstream), patch.object(release, "find_release", return_value=existing), patch.object(release, "output") as output, patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo"}):
+            release.discover("")
+            self.assertEqual(output.call_args.kwargs["needed"], "false")
+            release.discover("", verify_only=True)
+            self.assertEqual(output.call_args.kwargs["needed"], "true")
+            existing["body"] = release.release_notes(dict(identity, patch_sha256="different"), "123")
+            with self.assertRaisesRegex(ValueError, "differs"):
+                release.discover("", verify_only=True)
+
+    def test_incomplete_manifest_blocks_release_before_github(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            identity = self.fixture(path)
+            release.write_checksums(path, identity)
+            manifest = path / "SHA256SUMS"
+            manifest.write_text("\n".join(manifest.read_text().splitlines()[:-1]) + "\n")
+            with patch.object(release, "RELEASE", path), patch.object(release, "find_release") as find, patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo"}):
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    release.publish()
+                find.assert_not_called()
+
     def test_draft_is_found_when_tag_endpoint_returns_404(self):
         draft = {"id": 123, "draft": True, "tag_name": "v1.19.34-direct-system-dns.2"}
         first_page = [{"tag_name": f"older-{i}"} for i in range(100)]
@@ -68,8 +133,10 @@ class ReleaseGates(unittest.TestCase):
 
     def fixture(self, path):
         identity = {"custom_version": "v1.19.34-direct-system-dns.2",
-                    "upstream_commit": "abc", "patch_sha256": "def"}
+                    "upstream_commit": "abc", "patch_sha256": "def",
+                    "upstream_tag": "v1.19.34", "go_version": "1.27.1"}
         release.write_json(path / "BUILD-METADATA.json", identity)
+        (path / "source.tar.gz").write_bytes(b"source fixture")
         for platform in release.PLATFORMS:
             report = dict(identity, platform=platform, regression_passed=True, vet_passed=True, race_passed=True)
             release.write_json(path / f"test-report-{platform}.json", report)
@@ -110,7 +177,7 @@ class ReleaseGates(unittest.TestCase):
             path = Path(tmp)
             self.fixture(path)
             (path / "RELEASE-NOTES.md").write_text("fixture")
-            (path / "SHA256SUMS").write_text("".join(f"{release.sha(p)}  {p.name}\n" for p in path.iterdir()))
+            release.write_checksums(path, json.loads((path / "BUILD-METADATA.json").read_text()))
             commands = []
 
             def run(args, *unused, **kwargs):
@@ -131,8 +198,8 @@ class ReleaseGates(unittest.TestCase):
             path = Path(tmp)
             self.fixture(path)
             (path / "RELEASE-NOTES.md").write_text("fixture")
-            (path / "SHA256SUMS").write_text("".join(f"{release.sha(p)}  {p.name}\n" for p in path.iterdir()))
-            assets = [{"name": p.name, "size": p.stat().st_size, "digest": "sha256:wrong"} for p in path.iterdir()]
+            release.write_checksums(path, json.loads((path / "BUILD-METADATA.json").read_text()))
+            assets = [{"name": p.name, "size": p.stat().st_size, "digest": "sha256:wrong"} for p in release.public_files(path, json.loads((path / "BUILD-METADATA.json").read_text())) + [path / "SHA256SUMS"]]
             draft = {"id": 123, "draft": True}
             with patch.object(release, "RELEASE", path), patch.object(release, "find_release", return_value=draft), patch.object(release, "api", return_value={"assets": assets}), patch.object(release, "run") as run, patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
                 with self.assertRaisesRegex(ValueError, "digest mismatch"):
@@ -144,13 +211,18 @@ class ReleaseGates(unittest.TestCase):
             path = Path(tmp)
             self.fixture(path)
             (path / "RELEASE-NOTES.md").write_text("fixture")
-            (path / "SHA256SUMS").write_text("".join(f"{release.sha(p)}  {p.name}\n" for p in path.iterdir()))
-            assets = [{"name": p.name, "size": p.stat().st_size, "digest": "sha256:" + release.sha(p)} for p in path.iterdir()]
+            release.write_checksums(path, json.loads((path / "BUILD-METADATA.json").read_text()))
+            assets = [{"name": p.name, "size": p.stat().st_size, "digest": "sha256:" + release.sha(p)} for p in release.public_files(path, json.loads((path / "BUILD-METADATA.json").read_text())) + [path / "SHA256SUMS"]]
             draft = {"id": 123, "draft": True}
             with patch.object(release, "RELEASE", path), patch.object(release, "find_release", return_value=draft), patch.object(release, "api", side_effect=[{"assets": assets}, None]) as api, patch.object(release, "run") as run, patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
                 release.publish()
                 self.assertEqual(api.call_args_list[0].args[0], "repos/fixture/repo/releases/123")
                 self.assertFalse(any(c.args[0][:3] == ["gh", "release", "create"] for c in run.call_args_list))
+                upload = next(c.args[0] for c in run.call_args_list if c.args[0][:3] == ["gh", "release", "upload"])
+                uploaded_names = {Path(value).name for value in upload[7:]}
+                self.assertEqual(len(uploaded_names), 8)
+                self.assertIn("SHA256SUMS", uploaded_names)
+                self.assertFalse(any(name.startswith(("tests-", "test-report-", "race-", "smoke-")) for name in uploaded_names))
                 self.assertIn("--draft=false", run.call_args_list[-1].args[0])
 
 

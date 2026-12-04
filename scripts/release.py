@@ -89,7 +89,23 @@ def output(**values):
                 handle.write(f"{key}={value}\n")
 
 
-def discover(tag):
+def published_metadata(repo, release):
+    marker = re.search(r"<!-- mihomo-build-metadata (\{[^\n]*\}) -->", release.get("body") or "")
+    if marker:
+        metadata = json.loads(marker.group(1))
+    else:
+        # Compatibility with releases published before the compact asset list.
+        asset = next((a for a in release["assets"] if a["name"] == "BUILD-METADATA.json"), None)
+        if asset is None:
+            raise ValueError("Published release has no build identity; refusing to guess")
+        metadata = json.loads(run(["gh", "api", f"repos/{repo}/releases/assets/{asset['id']}",
+                                   "-H", "Accept: application/octet-stream"]))
+    if metadata.get("custom_version") != release["tag_name"]:
+        raise ValueError("Published build identity does not match the release tag")
+    return metadata
+
+
+def discover(tag, verify_only=False):
     upstream = CONFIG["upstream"]
     endpoint = f"tags/{stable_tag(tag)}" if tag else "latest"
     release = api(f"repos/{upstream}/releases/{endpoint}")
@@ -102,15 +118,12 @@ def discover(tag):
     existing = find_release(repo, custom)
     needed = existing is None or existing["draft"]
     if not needed:
-        meta_asset = next(a for a in existing["assets"] if a["name"] == "BUILD-METADATA.json")
-        content = run(["gh", "api", f"repos/{repo}/releases/assets/{meta_asset['id']}",
-                       "-H", "Accept: application/octet-stream"])
-        published = json.loads(content)
+        published = published_metadata(repo, existing)
         if published["patch_sha256"] != patch_sha or published["go_version"] != CONFIG["go_version"]:
             raise ValueError("Published version differs from this patch/toolchain; increment patch_revision")
     write_json(WORK / "discovery.json", {"upstream_tag": tag, "custom_version": custom,
                "upstream_release_id": release["id"], "upstream_published_at": release["published_at"]})
-    output(needed=str(needed).lower(), upstream_tag=tag, version=custom,
+    output(needed=str(needed or verify_only).lower(), upstream_tag=tag, version=custom,
            go_version=CONFIG["go_version"])
 
 
@@ -268,42 +281,67 @@ def validate_reports(directory):
     return metadata
 
 
+def public_files(directory, metadata):
+    # Reports remain required for validation, but are not user downloads.
+    names = ["source.tar.gz"]
+    for platform in PLATFORMS:
+        for arch in ("amd64", "arm64"):
+            suffix = ".zip" if platform == "windows" else ".tar.gz"
+            names.append(f"mihomo-{platform}-{arch}-{metadata['custom_version']}{suffix}")
+    files = [directory / name for name in sorted(names)]
+    for file in files:
+        if not file.is_file() or file.stat().st_size == 0:
+            raise ValueError(f"Missing public release file: {file.name}")
+    return files
+
+
+def write_checksums(directory, metadata):
+    files = public_files(directory, metadata)
+    (directory / "SHA256SUMS").write_text("".join(f"{sha(p)}  {p.name}\n" for p in files), encoding="utf-8")
+
+
+def release_notes(metadata, run_id=None):
+    version = metadata["custom_version"]
+    repo = os.environ.get("GITHUB_REPOSITORY", "Traced/mihomo-direct-system-dns")
+    run_id = run_id or os.environ.get("GITHUB_RUN_ID", "")
+    return f"""基于官方 [{metadata['upstream_tag']}](https://github.com/{CONFIG['upstream']}/releases/tag/{metadata['upstream_tag']})。
+
+最终出口为 DIRECT（含代理组选择 DIRECT）时使用独立系统 DNS；规则匹配及代理出口保持原有解析行为。无需新增配置项。
+
+### 下载
+
+- macOS：下载 `mihomo-darwin-*`；Apple Silicon 选 `arm64`，Intel 选 `amd64`。
+- Windows：下载 `mihomo-windows-*`；常见 Intel/AMD 电脑选 `amd64`，ARM 电脑选 `arm64`。
+- Linux：下载 `mihomo-linux-*`，按 CPU 选择 `amd64` 或 `arm64`。
+
+这是核心压缩包，解压后按[安装说明与平台限制](https://github.com/{repo}/blob/main/package/README.md)替换客户端核心。`SHA256SUMS` 用于校验下载文件，`source.tar.gz` 是此版本完整对应源码。
+
+三个系统的发布检查通过后生成这些包。测试日志和报告保留在 [Actions 构建记录](https://github.com/{repo}/actions/runs/{run_id})，不列为下载附件；详细验证范围见仓库说明。
+
+<!-- mihomo-build-metadata {json.dumps(metadata, sort_keys=True)} -->
+"""
+
+
 def assemble():
     metadata = validate_reports(RELEASE)
-    shutil.copy(ROOT / "package/README.md", RELEASE / "README.md")
-    version = metadata["custom_version"]
-    notes = f"""# {version}
-
-基于 [{metadata['upstream_tag']}](https://github.com/{CONFIG['upstream']}/releases/tag/{metadata['upstream_tag']})，上游提交 `{metadata['upstream_commit']}`。
-
-最终出口为 DIRECT 时使用独立系统 DNS；规则匹配阶段及代理出口保持原有解析行为。
-
-三个系统的 DNS/直连/代理组/规则/config/fake-ip 回归测试、竞态检测、全模块 go vet、原生核心版本与配置检查全部通过后，才发布以下六个核心压缩包。
-
-## 下载与安装
-
-选择对应系统和 CPU 架构的 `mihomo-*` 文件，解压后按 README 替换客户端核心。Windows 为 ZIP，macOS/Linux 为 tar.gz。这些是 Mihomo 核心包，不包含图形客户端；不会自动替换你电脑上正在运行的核心。
-
-## 验证范围
-
-测试在 GitHub 云端原生系统上运行，另一 CPU 架构做交叉编译和测试代码编译。Linux 额外运行真实 socket 的 SO_BINDTODEVICE/SO_MARK 测试。测试报告公开记录跳过项；六项核心行为回归测试必须实际通过，不允许跳过。云端不包含微信真实页面、用户现场 TUN/DNS 劫持或全部平台网络策略验收。平台限制见 README。
-
-附 `source.tar.gz` 完整对应源码、补丁、BUILD-METADATA.json、三个系统测试日志和 SHA256SUMS。
-
-构建流程：https://github.com/{os.environ.get('GITHUB_REPOSITORY', 'Traced/mihomo-direct-system-dns')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}
-"""
+    notes = release_notes(metadata)
     (RELEASE / "RELEASE-NOTES.md").write_text(notes, encoding="utf-8")
-    files = sorted(p for p in RELEASE.iterdir() if p.is_file() and p.name != "SHA256SUMS")
-    (RELEASE / "SHA256SUMS").write_text("".join(f"{sha(p)}  {p.name}\n" for p in files), encoding="utf-8")
+    write_checksums(RELEASE, metadata)
 
 
 def publish():
     metadata = validate_reports(RELEASE)
     version, repo = metadata["custom_version"], os.environ["GITHUB_REPOSITORY"]
+    files = public_files(RELEASE, metadata)
+    expected = {p.name for p in files}
+    seen = set()
     for line in (RELEASE / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split("  ", 1)
-        if Path(name).name != name or sha(RELEASE / name) != digest:
+        if name not in expected or name in seen or sha(RELEASE / name) != digest:
             raise ValueError("Release checksum mismatch")
+        seen.add(name)
+    if seen != expected:
+        raise ValueError("Release checksum manifest is incomplete")
     existing = find_release(repo, version)
     if existing and not existing["draft"]:
         raise ValueError("Refusing to modify an already published release")
@@ -315,7 +353,7 @@ def publish():
     draft = existing or find_release(repo, version)
     if draft is None or not draft["draft"]:
         raise ValueError("Expected an unpublished release draft")
-    files = sorted(p for p in RELEASE.iterdir() if p.is_file())
+    files.append(RELEASE / "SHA256SUMS")
     run(["gh", "release", "upload", version, "--repo", repo, "--clobber", *map(str, files)])
     uploaded = api(f"repos/{repo}/releases/{draft['id']}")
     assets = {a["name"]: a for a in uploaded["assets"]}
@@ -369,7 +407,7 @@ def main():
     parser.add_argument("--platform", choices=PLATFORMS)
     args = parser.parse_args()
     if args.command == "discover":
-        discover(args.tag)
+        discover(args.tag, verify_only=os.getenv("VERIFY_ONLY") == "true")
     elif args.command == "heartbeat":
         heartbeat(args.tag)
     elif args.command in ("test", "build"):
