@@ -87,7 +87,11 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: ${{ needs.prepare.outputs.go_version }}
-          cache-dependency-path: _work/source/go.sum
+          cache-dependency-path: |
+            _work/source/go.sum
+            installer/go.sum
+      - name: Native installer transaction and IPC tests
+        run: python scripts/release.py test-installer --platform '${{ matrix.platform }}'
       - name: Native tests, mandatory regressions, race detection and vet
         run: python scripts/release.py test --platform '${{ matrix.platform }}'
       - name: Build both CPU architectures and run native smoke tests
@@ -103,6 +107,8 @@ jobs:
             _work/release/race-*.txt
             _work/release/smoke-*.txt
             _work/release/linux-binding.txt
+            _work/release/installer-tests-*.txt
+            _work/release/installer-report-*.json
           if-no-files-found: error
           retention-days: 14
       - name: Preserve failure logs
@@ -113,6 +119,7 @@ jobs:
           path: |
             _work/release/tests-*.jsonl
             _work/release/race-*.txt
+            _work/release/installer-tests-*.txt
           if-no-files-found: ignore
           retention-days: 14
 

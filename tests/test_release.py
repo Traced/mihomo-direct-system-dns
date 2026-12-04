@@ -58,7 +58,7 @@ class ReleaseGates(unittest.TestCase):
             release.published_metadata("fixture/repo", {"tag_name": identity["custom_version"], "assets": []})
 
     def test_verify_only_rebuilds_existing_release_without_bypassing_identity(self):
-        identity = {"custom_version": "v1.19.34-direct-system-dns.2", "upstream_tag": "v1.19.34",
+        identity = {"custom_version": f"v1.19.34-direct-system-dns.{release.CONFIG['patch_revision']}", "upstream_tag": "v1.19.34",
                     "patch_sha256": release.sha(release.ROOT / release.CONFIG["patch"]),
                     "go_version": release.CONFIG["go_version"]}
         upstream = {"tag_name": "v1.19.34", "draft": False, "prerelease": False, "id": 1, "published_at": "date"}
@@ -134,10 +134,12 @@ class ReleaseGates(unittest.TestCase):
     def fixture(self, path):
         identity = {"custom_version": "v1.19.34-direct-system-dns.2",
                     "upstream_commit": "abc", "patch_sha256": "def",
-                    "upstream_tag": "v1.19.34", "go_version": "1.27.1"}
+                    "upstream_tag": "v1.19.34", "go_version": "1.27.1", "automation_commit": "fixture-commit"}
         release.write_json(path / "BUILD-METADATA.json", identity)
         (path / "source.tar.gz").write_bytes(b"source fixture")
         for platform in release.PLATFORMS:
+            release.write_json(path / f"installer-report-{platform}.json", {
+                "platform": platform, "passed": True, "automation_commit": identity["automation_commit"]})
             report = dict(identity, platform=platform, regression_passed=True, vet_passed=True, race_passed=True)
             release.write_json(path / f"test-report-{platform}.json", report)
             (path / f"tests-{platform}.jsonl").write_text("\n".join(map(json.dumps, events(platform))))
@@ -145,6 +147,26 @@ class ReleaseGates(unittest.TestCase):
                 suffix = ".zip" if platform == "windows" else ".tar.gz"
                 (path / f"mihomo-{platform}-{arch}-{identity['custom_version']}{suffix}").write_bytes(b"fixture")
         return identity
+
+    def test_installer_failure_or_wrong_build_blocks_release(self):
+        for change in ({"passed": False}, {"automation_commit": "other"}, {"platform": "other"}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                self.fixture(path)
+                report_path = path / "installer-report-windows.json"
+                report = json.loads(report_path.read_text())
+                report.update(change)
+                release.write_json(report_path, report)
+                with self.assertRaisesRegex(ValueError, "installer tests"):
+                    release.validate_reports(path)
+
+    def test_missing_installer_report_blocks_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            self.fixture(path)
+            (path / "installer-report-darwin.json").unlink()
+            with self.assertRaises(FileNotFoundError):
+                release.validate_reports(path)
 
     def test_missing_platform_or_package_blocks_release(self):
         with tempfile.TemporaryDirectory() as tmp:

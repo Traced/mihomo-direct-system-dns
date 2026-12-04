@@ -155,6 +155,9 @@ def prepare():
     with tarfile.open(RELEASE / "source.tar.gz", "w:gz") as archive:
         for name in files + ["BUILD-METADATA.json", "CUSTOM-README.md"]:
             archive.add(SOURCE / name, arcname="source/" + name, recursive=False)
+        archive.add(ROOT / "installer", arcname="source/custom-installer")
+        for name in ("install-macos.command", "restore-macos.command", "install-windows.cmd", "restore-windows.cmd"):
+            archive.add(ROOT / "package" / name, arcname="source/custom-installer/launchers/" + name)
 
 
 def check_tests(log, platform):
@@ -220,6 +223,27 @@ def test(platform):
     write_json(RELEASE / f"test-report-{platform}.json", report)
 
 
+def test_installer(platform):
+    env = dict(os.environ, CGO_ENABLED="1", GOTOOLCHAIN="local")
+    if run(["go", "env", "GOOS"], ROOT / "installer", env) != platform:
+        raise ValueError("Installer tests must run on the native platform")
+    RELEASE.mkdir(parents=True, exist_ok=True)
+    with (RELEASE / f"installer-tests-{platform}.txt").open("w", encoding="utf-8") as stream:
+        subprocess.run(["go", "test", "-v", "-race", "-count=1", "-timeout=3m", "./..."],
+                       cwd=ROOT / "installer", env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
+    text = (RELEASE / f"installer-tests-{platform}.txt").read_text(encoding="utf-8")
+    required = ["TestInstallAndRestoreSeparateCopies", "TestPartialServiceFailureRollsBackBothCopies",
+                "TestFailedRestartRollsBackAndChecksOriginal", "TestRollbackFailureIsReported",
+                "TestCorruptBackupCannotBeRestored", "TestRepeatedInstallPreservesOriginalBackup"]
+    if platform == "darwin": required.append("TestNativeUnixController")
+    if platform == "windows": required += ["TestNativePipeController", "TestWindowsArgumentQuoting", "TestWindowsControllerIdentityAndUnicode", "TestRunningExecutableReplacement"]
+    if any(f"--- PASS: {name} " not in text for name in required):
+        raise ValueError("Required installer regression did not pass")
+    subprocess.run(["go", "vet", "./..."], cwd=ROOT / "installer", env=env, check=True)
+    write_json(RELEASE / f"installer-report-{platform}.json", {"platform": platform, "passed": True,
+               "automation_commit": os.getenv("GITHUB_SHA", "local"), "required_tests": required})
+
+
 def build(platform):
     metadata = json.loads((SOURCE / "BUILD-METADATA.json").read_text())
     version = metadata["custom_version"]
@@ -249,8 +273,20 @@ def build(platform):
         shutil.copy(ROOT / "LICENSE", folder / "LICENSE")
         for file in ("README.md", "example.yaml"):
             shutil.copy(ROOT / "package" / file, folder / file)
+        installer_metadata = {}
+        if platform in ("darwin", "windows"):
+            helper = folder / ("core-installer.exe" if platform == "windows" else "core-installer")
+            run(["go", "build", "-mod=readonly", "-trimpath", "-ldflags", "-s -w", "-o", str(helper), "."],
+                ROOT / "installer", env)
+            helper.chmod(0o755)
+            installer_metadata["installer_sha256"] = sha(helper)
+            suffix = "windows.cmd" if platform == "windows" else "macos.command"
+            for action in ("install", "restore"):
+                launcher = folder / (action + "-" + suffix)
+                shutil.copy(ROOT / "package" / launcher.name, launcher)
+                launcher.chmod(0o755)
         write_json(folder / "BUILD-METADATA.json", dict(metadata, platform=platform, arch=arch,
-                   binary_sha256=sha(binary), native_test_arch=native_arch))
+                   binary_sha256=sha(binary), native_test_arch=native_arch, **installer_metadata))
         if platform == "windows":
             with zipfile.ZipFile(RELEASE / (name + ".zip"), "w", zipfile.ZIP_DEFLATED) as archive:
                 for file in sorted(folder.iterdir()):
@@ -263,6 +299,9 @@ def build(platform):
 def validate_reports(directory):
     metadata = json.loads((directory / "BUILD-METADATA.json").read_text())
     for platform in PLATFORMS:
+        installer = json.loads((directory / f"installer-report-{platform}.json").read_text())
+        if installer.get("passed") is not True or installer.get("platform") != platform or installer.get("automation_commit") != metadata["automation_commit"]:
+            raise ValueError(f"Missing or mismatched installer tests for {platform}")
         report = json.loads((directory / f"test-report-{platform}.json").read_text())
         if report.get("platform") != platform:
             raise ValueError("Wrong platform report")
@@ -314,7 +353,9 @@ def release_notes(metadata, run_id=None):
 - Windows：下载 `mihomo-windows-*`；常见 Intel/AMD 电脑选 `amd64`，ARM 电脑选 `arm64`。
 - Linux：下载 `mihomo-linux-*`，按 CPU 选择 `amd64` 或 `arm64`。
 
-这是核心压缩包，解压后按[安装说明与平台限制](https://github.com/{repo}/blob/main/package/README.md)替换客户端核心。`SHA256SUMS` 用于校验下载文件，`source.tar.gz` 是此版本完整对应源码。
+macOS 解压后双击 `install-macos.command`，Windows 解压后双击 `install-windows.cmd`，按提示安装到 Clash Verge Rev；需要恢复时运行对应的 `restore-*` 文件。安装器会校验、备份并重启核心，服务模式通过客户端官方安装器同步更新。[安装说明与支持范围](https://github.com/{repo}/blob/main/package/README.md)。
+
+Linux 使用手动替换。`SHA256SUMS` 用于校验下载文件，`source.tar.gz` 包含核心与安装器的对应源码。
 
 三个系统的发布检查通过后生成这些包。测试日志和报告保留在 [Actions 构建记录](https://github.com/{repo}/actions/runs/{run_id})，不列为下载附件；详细验证范围见仓库说明。
 
@@ -402,7 +443,7 @@ def heartbeat(tag):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["discover", "prepare", "test", "build", "assemble", "publish", "heartbeat"])
+    parser.add_argument("command", choices=["discover", "prepare", "test", "test-installer", "build", "assemble", "publish", "heartbeat"])
     parser.add_argument("--tag", default="")
     parser.add_argument("--platform", choices=PLATFORMS)
     args = parser.parse_args()
@@ -410,10 +451,10 @@ def main():
         discover(args.tag, verify_only=os.getenv("VERIFY_ONLY") == "true")
     elif args.command == "heartbeat":
         heartbeat(args.tag)
-    elif args.command in ("test", "build"):
+    elif args.command in ("test", "test-installer", "build"):
         if not args.platform:
             parser.error("--platform is required")
-        globals()[args.command](args.platform)
+        globals()[args.command.replace("-", "_")](args.platform)
     else:
         globals()[args.command]()
 
