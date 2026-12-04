@@ -16,6 +16,14 @@
 
 首次发布阶段遇到 GitHub 按 tag 查询未发布草稿返回 404，流程因此保持草稿状态。发布脚本现通过分页列表定位草稿，再使用数字 Release ID 校验上传资产；已用真实草稿确认并增加回归测试。发布保护测试共 13 项通过。
 
+## Release 附件与 Actions 更新
+
+2026-12-03（America/Sao_Paulo）按维护要求精简已发布版本和后续发布附件：保留六个核心包、`SHA256SUMS` 与完整源码 `source.tar.gz`，移除 17 个测试日志、报告及重复说明附件。六个核心包和源码的资产 ID、大小及 SHA-256 均保持不变；校验清单仅覆盖保留的七个下载文件。测试报告继续作为发布门槛，并保留在对应 Actions 构建产物内。
+
+上传/下载 Action 分别升级并固定到 `actions/upload-artifact v7.0.2` 和 `actions/download-artifact v8.0.2` 的提交，二者均使用 Node.js 24。新增 `verify_only` 手动运行选项，用于完整测试、编译和汇总校验，且不修改已发布资产。
+
+[完整验证运行](https://github.com/Traced/mihomo-direct-system-dns/actions/runs/47238986657) 的三个系统及汇总检查全部成功，Node.js 20 弃用警告已消除；macOS 仅有 GitHub 机器容量/排队信息提示。发布保护测试现为 18 项，通过工作流语法检查；清理后再次查询已发布版本得到 `needed=false`，确认不依赖已移除的元数据附件来识别已有版本。
+
 ## 额外的上游协议检查
 
 此外执行 `SKIP_INTEROP_TEST=1 CGO_ENABLED=0 go test -tags with_gvisor ./...` 时，上游 `listener/inbound` 并发协议测试出现错误；该全量测试没有通过，不能将定向回归通过表述为所有上游测试通过。
