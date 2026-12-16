@@ -13,6 +13,8 @@ spec.loader.exec_module(release)
 
 def events(platform):
     required = copy.deepcopy(release.REQUIRED)
+    if platform == "darwin":
+        required["github.com/metacubex/mihomo/dns"].update({"TestVergeOriginalDNS", "TestVergeNetworkChange"})
     if platform == "windows":
         required["github.com/metacubex/mihomo/dns"].add("TestWindowsRouteLayout")
     return [{"Action": "pass", "Package": package, "Test": test}
@@ -130,6 +132,13 @@ class ReleaseGates(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(events("linux"), "windows")
         self.check(events("windows"), "windows")
+
+    def test_macos_requires_original_network_dns_and_cache_regressions(self):
+        for name in ("TestVergeOriginalDNS", "TestVergeNetworkChange"):
+            rows = events("darwin")
+            next(row for row in rows if row["Test"] == name)["Action"] = "skip"
+            with self.assertRaisesRegex(ValueError, name):
+                self.check(rows, "darwin")
 
     def fixture(self, path):
         identity = {"custom_version": "v1.19.34-direct-system-dns.2",

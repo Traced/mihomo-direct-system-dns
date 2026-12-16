@@ -162,6 +162,8 @@ def prepare():
 
 def check_tests(log, platform):
     required = {p: set(tests) for p, tests in REQUIRED.items()}
+    if platform == "darwin":
+        required["github.com/metacubex/mihomo/dns"].update({"TestVergeOriginalDNS", "TestVergeNetworkChange"})
     if platform == "windows":
         required["github.com/metacubex/mihomo/dns"].add("TestWindowsRouteLayout")
     statuses, skips, packages = {}, [], set()
@@ -346,6 +348,8 @@ def release_notes(metadata, run_id=None):
     return f"""基于官方 [{metadata['upstream_tag']}](https://github.com/{CONFIG['upstream']}/releases/tag/{metadata['upstream_tag']})。
 
 最终出口为 DIRECT（含代理组选择 DIRECT）时使用独立系统 DNS；规则匹配及代理出口保持原有解析行为。无需新增配置项。
+
+macOS 在识别到 Clash Verge Rev 管理的 TUN 占位 DNS 和对应网络备份时，优先使用接管前手动设置的 DNS。原先使用自动设置的网络会重新读取当前网卡下发的 DNS。不会改写系统设置。
 
 ### 下载
 

@@ -9,7 +9,9 @@
 
 macOS 和 Windows 下载包从修订 `.3` 起内置 Clash Verge Rev 的一键替换、恢复脚本。完整解压后分别双击 `install-macos.command` 或 `install-windows.cmd`，确认路径并允许管理员权限即可。会自动校验、备份、同步服务核心并验证重启版本；详情和支持范围见[安装说明](package/README.md)。
 
-已向官方提交 [PR #3561](https://github.com/MetaCubeX/mihomo/pull/3561)，包含实现、动机、配置优先级变化和平台限制。提案基于官方 `Alpha` 分支，目前为草稿，尚未合并；本仓库继续独立跟进官方稳定 Release。
+已向官方提交 [PR #3561](https://github.com/MetaCubeX/mihomo/pull/3561)，包含实现、动机、配置优先级变化和平台限制。提案基于官方 `Alpha` 分支。本仓库独立跟进官方稳定 Release。
+
+从修订 `.4` 起，macOS 会核对 Clash Verge Rev 的占位 DNS 与当前网络的备份。原先手动设置的地址按原顺序使用，自动配置则从当前网卡重新读取，网络变化会使直连缓存失效。补丁现以官方 v1.19.35 为基线，保留该版本的 DIRECT UDP 端口冲突修复。
 
 ## 自动更新流程
 

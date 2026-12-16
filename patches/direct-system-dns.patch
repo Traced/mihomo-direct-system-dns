@@ -1,17 +1,19 @@
 diff --git a/adapter/outbound/direct.go b/adapter/outbound/direct.go
-index 1e2b2ef..ce038de 100644
+index 57653b7..46e7ad3 100644
 --- a/adapter/outbound/direct.go
 +++ b/adapter/outbound/direct.go
-@@ -3,6 +3,8 @@ package outbound
+@@ -3,8 +3,10 @@ package outbound
  import (
  	"context"
  	"fmt"
 +	"net"
+ 	"net/netip"
+ 	"runtime"
 +	"strconv"
  
  	"github.com/metacubex/mihomo/component/dialer"
  	"github.com/metacubex/mihomo/component/loopback"
-@@ -26,8 +28,16 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
+@@ -28,8 +30,16 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
  		return nil, err
  	}
  	opts := d.DialOptions()
@@ -30,7 +32,7 @@ index 1e2b2ef..ce038de 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -50,8 +60,16 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
+@@ -67,8 +77,16 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
  }
  
  func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
@@ -49,7 +51,7 @@ index 1e2b2ef..ce038de 100644
  		if err != nil {
  			return fmt.Errorf("can't resolve ip: %w", err)
  		}
-@@ -60,6 +78,30 @@ func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+@@ -77,6 +95,30 @@ func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
  	return nil
  }
  
@@ -305,10 +307,10 @@ index 76d1e0e..1f0410f 100644
  	}
 diff --git a/dns/direct_system.go b/dns/direct_system.go
 new file mode 100644
-index 0000000..ae4ecd9
+index 0000000..a09811b
 --- /dev/null
 +++ b/dns/direct_system.go
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,284 @@
 +package dns
 +
 +import (
@@ -479,6 +481,21 @@ index 0000000..ae4ecd9
 +func (c *directSystemClient) Address() string  { return "DIRECT-system" }
 +func (c *directSystemClient) ResetConnection() {}
 +
++func (s systemDNSSnapshot) localDNSAddress(ip netip.Addr, iface string) bool {
++	// The same IPv6 link-local address can refer to a different host on each
++	// interface (e.g. fe80::1 on lo0 and a LAN router on en0).
++	if ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() != "" && ip.Zone() != iface {
++		return true
++	}
++	for _, addr := range s.localAddresses {
++		if addr.WithZone("").Unmap() == ip.WithZone("").Unmap() &&
++			(addr.Zone() == "" || addr.Zone() == iface) {
++			return true
++		}
++	}
++	return false
++}
++
 +func (s systemDNSSnapshot) route(host string) (systemDNSRoute, error) {
 +	host = strings.ToLower(strings.TrimSuffix(host, "."))
 +	best, specificity := -1, -1
@@ -531,14 +548,7 @@ index 0000000..ae4ecd9
 +	// Keep the system's server order; don't race unrelated DNS servers.
 +	for _, server := range route.servers {
 +		ip, err := netip.ParseAddr(server)
-+		local := false
-+		for _, addr := range c.snapshot.localAddresses {
-+			if addr.Unmap() == ip.WithZone("").Unmap() {
-+				local = true
-+				break
-+			}
-+		}
-+		if err != nil || local || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || resolver.IsFakeIP(ip) || resolver.IsSystemDnsBlacklisted(server) {
++		if err != nil || c.snapshot.localDNSAddress(ip, route.iface) || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || resolver.IsFakeIP(ip) || resolver.IsSystemDnsBlacklisted(server, ip.WithZone("").String()) {
 +			lastErr = fmt.Errorf("unsafe system DNS server %q; refusing possible DNS loop", server)
 +			continue
 +		}
@@ -556,6 +566,7 @@ index 0000000..ae4ecd9
 +		if err == nil {
 +			err = fmt.Errorf("system DNS response: %s", D.RcodeToString[answer.Rcode])
 +		}
++		log.Debugln("[DIRECT-DNS] %s failed on %s: %v", address, route.iface, err)
 +		lastErr = err
 +		if ctx.Err() != nil {
 +			return nil, ctx.Err()
@@ -670,10 +681,10 @@ index 0000000..f41466d
 +}
 diff --git a/dns/direct_system_darwin.go b/dns/direct_system_darwin.go
 new file mode 100644
-index 0000000..facfda1
+index 0000000..96277c4
 --- /dev/null
 +++ b/dns/direct_system_darwin.go
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,106 @@
 +package dns
 +
 +import (
@@ -723,6 +734,9 @@ index 0000000..facfda1
 +	// Include the route (gateway) and interface addresses for DHCP/network changes
 +	// that keep the same DNS servers and interface name.
 +	snapshot.key = string(dns) + string(route)
++	if err = beforeVergeDNS(ctx, &snapshot); err != nil {
++		return snapshot, fmt.Errorf("get original network DNS: %w", err)
++	}
 +	interfaces, err := net.Interfaces()
 +	if err != nil {
 +		return snapshot, err
@@ -735,7 +749,11 @@ index 0000000..facfda1
 +		snapshot.key += fmt.Sprint(iface.Index, iface.Name, iface.Flags, addresses)
 +		for _, address := range addresses {
 +			if prefix, err := netip.ParsePrefix(address.String()); err == nil {
-+				snapshot.localAddresses = append(snapshot.localAddresses, prefix.Addr())
++				addr := prefix.Addr()
++				if addr.Is6() && addr.IsLinkLocalUnicast() {
++					addr = addr.WithZone(iface.Name)
++				}
++				snapshot.localAddresses = append(snapshot.localAddresses, addr)
 +			}
 +		}
 +	}
@@ -1773,8 +1791,330 @@ index 0000000..c0f910c
 +		t.Fatal("Windows SDK route ABI mismatch")
 +	}
 +}
+diff --git a/dns/direct_verge_darwin.go b/dns/direct_verge_darwin.go
+new file mode 100644
+index 0000000..d7db4da
+--- /dev/null
++++ b/dns/direct_verge_darwin.go
+@@ -0,0 +1,211 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/netip"
++	"os"
++	"os/exec"
++	"os/user"
++	"path/filepath"
++	"regexp"
++	"strconv"
++	"strings"
++	"syscall"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// Match Verge's exact placeholder lists only as ownership hints. They are never
++// supplied as upstream servers. An address alone cannot identify an override.
++const (
++	vergeLegacy  = "114.114.114.114"
++	vergeCurrent = "114.114.114.114\n223.5.5.5\n1.1.1.1"
++	vergeMarker  = "# clash-verge-dns-managed\n"
++	vergeAppID   = "io.github.clash-verge-rev.clash-verge-rev"
++)
++
++var vergeServiceID = regexp.MustCompile("^[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}$")
++
++// Service mode runs as root with a separate runtime directory. Do not use
++// root's HOME, a fixed username or the currently active console user.
++func vergeOwner(runtimeDir string, euid int) (int, error) {
++	if euid != 0 {
++		return euid, nil
++	}
++	const root = "/Library/Application Support/clash-verge-service/users/"
++	dir := filepath.Clean(runtimeDir)
++	if !strings.HasPrefix(dir, root) || filepath.Base(dir) != "runtime" {
++		return 0, nil
++	}
++	value := filepath.Base(filepath.Dir(dir))
++	id, err := strconv.ParseUint(value, 10, 32)
++	if err != nil || id == 0 || dir != root+strconv.FormatUint(id, 10)+"/runtime" {
++		return 0, errors.New("invalid Verge service owner")
++	}
++	return int(id), nil
++}
++
++func vergeBackup(service string) (string, error) {
++	if !vergeServiceID.MatchString(service) {
++		return "", errors.New("invalid network service ID")
++	}
++	uid, err := vergeOwner(C.Path.HomeDir(), os.Geteuid())
++	if err != nil || uid == 0 {
++		return "", err
++	}
++	u, err := user.LookupId(strconv.Itoa(uid))
++	if err != nil {
++		return "", err
++	}
++	path := filepath.Join(u.HomeDir, "Library", "Application Support", vergeAppID, ".original_dns", service)
++	// Only accept a small, regular file belonging to the invoking user.
++	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
++	if os.IsNotExist(err) {
++		return "", nil
++	}
++	if err != nil {
++		return "", err
++	}
++	defer f.Close()
++	info, err := f.Stat()
++	if err != nil {
++		return "", err
++	}
++	if !info.Mode().IsRegular() || int(info.Sys().(*syscall.Stat_t).Uid) != uid || info.Size() > 4096 {
++		return "", errors.New("invalid Verge DNS backup")
++	}
++	buf, err := io.ReadAll(io.LimitReader(f, 4097))
++	if err != nil {
++		return "", err
++	}
++	if len(buf) > 4096 || len(strings.TrimSpace(string(buf))) == 0 {
++		return "", errors.New("invalid Verge DNS backup data")
++	}
++	return strings.TrimSpace(string(buf)), nil
++}
++
++func darwinStore(ctx context.Context, keys ...string) (string, error) {
++	cmd := exec.CommandContext(ctx, "/usr/sbin/scutil")
++	cmd.Stdin = strings.NewReader("show " + strings.Join(keys, "\nshow ") + "\nquit\n")
++	out, err := cmd.Output()
++	return string(out), err
++}
++
++func primaryService(text string) (id, iface string) {
++	for _, line := range strings.Split(text, "\n") {
++		key, val, _ := strings.Cut(strings.TrimSpace(line), " : ")
++		switch key {
++		case "PrimaryService":
++			id = val
++		case "PrimaryInterface":
++			iface = val
++		}
++	}
++	return
++}
++
++func dynamicServers(text string) ([]string, error) {
++	var servers []string
++	reading := false
++	for _, line := range strings.Split(text, "\n") {
++		line = strings.TrimSpace(line)
++		if !reading {
++			reading = line == "ServerAddresses : <array> {"
++			continue
++		}
++		if line == "}" {
++			break
++		}
++		_, ip, ok := strings.Cut(line, " : ")
++		if !ok {
++			return nil, errors.New("invalid network DNS state")
++		}
++		servers = append(servers, ip)
++	}
++	return servers, nil
++}
++
++func beforeVergeDNS(ctx context.Context, s *systemDNSSnapshot) error {
++	if len(s.resolvers) == 0 {
++		return nil
++	}
++	r := &s.resolvers[0]
++	if !r.primary || r.mdns || r.domain != "" || r.port != "53" {
++		return nil
++	}
++	active := strings.Join(r.servers, "\n")
++	if active != vergeLegacy && active != vergeCurrent {
++		return nil
++	}
++	const primary = "State:/Network/Global/IPv4"
++	global, err := darwinStore(ctx, primary)
++	if err != nil {
++		return err
++	}
++	id, iface := primaryService(global)
++	if id == "" && iface == "" {
++		return nil
++	} // No IPv4 primary, so Verge cannot own this resolver.
++	if !vergeServiceID.MatchString(id) || iface == "" {
++		return errors.New("invalid primary network service")
++	}
++	if r.iface != "" && r.iface != iface {
++		return nil
++	}
++	backup, err := vergeBackup(id)
++	if err != nil || backup == "" {
++		return err
++	}
++	return restoreVergeRoute(s, id, iface, backup, func() ([]string, error) {
++		// State is the network-provided DNS, Setup is the temporary manual override.
++		state, e := darwinStore(ctx, "State:/Network/Service/"+id+"/DNS", primary)
++		if e != nil {
++			return nil, e
++		}
++		if current, device := primaryService(state); current != id || device != iface {
++			return nil, errors.New("primary network changed during DNS lookup")
++		}
++		return dynamicServers(state)
++	})
++}
++
++func restoreVergeRoute(s *systemDNSSnapshot, id, iface, backup string, dynamic func() ([]string, error)) error {
++	r := &s.resolvers[0]
++	active := strings.Join(r.servers, "\n")
++	marked := strings.HasPrefix(backup, vergeMarker)
++	// A user may have edited DNS after starting Verge. Mirror the client's
++	// ownership checks, including its migration from the old single placeholder.
++	if backup == "" || (active != vergeCurrent && (active != vergeLegacy || marked)) {
++		return nil
++	}
++	saved := strings.TrimPrefix(backup, vergeMarker)
++	var servers []string
++	if saved == "empty" {
++		var err error
++		servers, err = dynamic()
++		if err != nil {
++			return err
++		}
++	} else {
++		servers = strings.Split(saved, "\n")
++	}
++	if len(servers) == 0 {
++		return errors.New("managed DNS has no original network servers")
++	}
++	for _, server := range servers {
++		ip, err := netip.ParseAddr(server)
++		if err != nil || ip.Zone() != "" && ip.Zone() != iface {
++			return errors.New("invalid original DNS address or interface")
++		}
++	}
++	if iface != s.defaultInterface {
++		return errors.New("primary service and default route differ during DNS lookup")
++	}
++	r.servers = servers
++	r.iface = iface
++	s.key += fmt.Sprintf("\noriginal DNS: %s %s %q", id, iface, servers)
++	return nil
++}
+diff --git a/dns/direct_verge_darwin_test.go b/dns/direct_verge_darwin_test.go
+new file mode 100644
+index 0000000..e434925
+--- /dev/null
++++ b/dns/direct_verge_darwin_test.go
+@@ -0,0 +1,99 @@
++package dns
++
++import (
++	"errors"
++	"net/netip"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++func TestVergeOriginalDNS(t *testing.T) {
++	const service = "D87077E6-B9FB-4E97-80DE-2D141F13E972"
++	for _, tc := range []struct {
++		name, active, saved, want string
++		dynamic, fail             bool
++	}{
++		{"old automatic", vergeLegacy, "empty", "192.0.2.53\nfe80::1", true, false},
++		{"new automatic", vergeCurrent, vergeMarker + "empty", "192.0.2.53\nfe80::1", true, false},
++		{"manual order", vergeCurrent, vergeMarker + "192.0.2.77\n2001:db8::53", "192.0.2.77\n2001:db8::53", false, false},
++		{"legacy migration", vergeCurrent, "192.0.2.2", "192.0.2.2", false, false},
++		{"no backup", vergeCurrent, "", vergeCurrent, false, false},
++		{"manual 114 after update", vergeLegacy, vergeMarker + "empty", vergeLegacy, false, false},
++		{"changed by user", "192.0.2.8", vergeMarker + "empty", "192.0.2.8", false, false},
++		{"malformed backup", vergeCurrent, vergeMarker + "not an address", "", false, true},
++		{"zone mismatch", vergeCurrent, vergeMarker + "fe80::1%en9", "", false, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			s := systemDNSSnapshot{defaultInterface: "en6", key: "network", resolvers: []systemDNSRoute{
++				{primary: true, servers: strings.Split(tc.active, "\n")},
++				{domain: "corp.test", servers: []string{"192.0.2.99"}, iface: "utun9"},
++			}}
++			called := false
++			err := restoreVergeRoute(&s, service, "en6", tc.saved, func() ([]string, error) {
++				called = true
++				return dynamicServers("<dictionary> {\n Other : <array> {\n  0 : other\n }\n ServerAddresses : <array> {\n  0 : 192.0.2.53\n  1 : fe80::1\n }\n}\n")
++			})
++			if (err != nil) != tc.fail || called != tc.dynamic {
++				t.Fatalf("dynamic=%v err=%v", called, err)
++			}
++			if tc.fail {
++				return
++			}
++			r, err := s.route("mp.weixin.qq.com")
++			if err != nil || strings.Join(r.servers, "\n") != tc.want || r.iface != "en6" {
++				t.Fatalf("%+v, %v", r, err)
++			}
++			r, err = s.route("intranet.corp.test")
++			if err != nil || !reflect.DeepEqual(r.servers, []string{"192.0.2.99"}) || r.iface != "utun9" {
++				t.Fatalf("split DNS lost: %+v", r)
++			}
++		})
++	}
++}
++
++func TestVergeNetworkChange(t *testing.T) {
++	snapshot := systemDNSSnapshot{localAddresses: []netip.Addr{netip.MustParseAddr("fe80::1%lo0"), netip.MustParseAddr("fe80::2%en6")}}
++	if snapshot.localDNSAddress(netip.MustParseAddr("fe80::1"), "en6") ||
++		!snapshot.localDNSAddress(netip.MustParseAddr("fe80::2"), "en6") ||
++		!snapshot.localDNSAddress(netip.MustParseAddr("fe80::1%lo0"), "en6") {
++		t.Fatal("link-local DNS must respect interface scope and reject local addresses")
++	}
++	makeSnapshot := func() systemDNSSnapshot {
++		return systemDNSSnapshot{defaultInterface: "en1", key: "stable", resolvers: []systemDNSRoute{{primary: true, servers: strings.Split(vergeCurrent, "\n")}}}
++	}
++	var previous string
++	for _, server := range []string{"192.0.2.1", "192.0.2.2"} {
++		s := makeSnapshot()
++		err := restoreVergeRoute(&s, "primary", "en1", vergeMarker+"empty", func() ([]string, error) { return []string{server}, nil })
++		if err != nil || s.key == previous || s.key == "stable" {
++			t.Fatalf("stale cache identity: %q %v", s.key, err)
++		}
++		previous = s.key
++	}
++	for _, test := range []struct {
++		iface   string
++		servers []string
++		err     error
++	}{
++		{"en1", nil, nil}, {"en1", nil, errors.New("network changed")}, {"en9", []string{"192.0.2.4"}, nil},
++	} {
++		s := makeSnapshot()
++		if err := restoreVergeRoute(&s, "primary", test.iface, vergeMarker+"empty", func() ([]string, error) { return test.servers, test.err }); err == nil {
++			t.Fatal("used a placeholder after a network error")
++		}
++	}
++	const runtimeRoot = "/Library/Application Support/clash-verge-service/users/"
++	if uid, err := vergeOwner(runtimeRoot+"503/runtime", 0); err != nil || uid != 503 {
++		t.Fatalf("service user: %d %v", uid, err)
++	}
++	if uid, err := vergeOwner(runtimeRoot+"503/runtime", 504); err != nil || uid != 504 {
++		t.Fatalf("sidecar user: %d %v", uid, err)
++	}
++	if uid, err := vergeOwner("/var/root/.config/mihomo", 0); err != nil || uid != 0 {
++		t.Fatal("unrelated root process adopted a user")
++	}
++	if _, err := vergeBackup("../../invalid"); err == nil {
++		t.Fatal("invalid service identifier accepted")
++	}
++}
 diff --git a/go.mod b/go.mod
-index 748fd5e..19dbd13 100644
+index 7784e96..bc1d8fc 100644
 --- a/go.mod
 +++ b/go.mod
 @@ -99,6 +99,7 @@ require (
@@ -1786,7 +2126,7 @@ index 748fd5e..19dbd13 100644
  	github.com/google/btree v1.1.3 // indirect
  	github.com/google/go-cmp v0.6.0 // indirect
 diff --git a/go.sum b/go.sum
-index f1b11ab..648f55c 100644
+index 7c3b2fb..d925fc5 100644
 --- a/go.sum
 +++ b/go.sum
 @@ -56,6 +56,8 @@ github.com/gobwas/pool v0.2.1 h1:xfeeEhW7pwmX8nuLVlqbzVc7udMDrwetjEv+TZIz1og=
@@ -1799,7 +2139,7 @@ index f1b11ab..648f55c 100644
  github.com/gofrs/uuid/v5 v5.4.0/go.mod h1:CDOjlDMVAtN56jqyRUZh58JT31Tiw7/oQyEXZV+9bD8=
  github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 h1:f+oWsMOmNPc8JmEHVZIycC7hBoQxHH9pNKQORJNozsQ=
 diff --git a/hub/executor/executor.go b/hub/executor/executor.go
-index 796face..8d2cd3e 100644
+index 9c32b49..cffe17f 100644
 --- a/hub/executor/executor.go
 +++ b/hub/executor/executor.go
 @@ -102,7 +102,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
