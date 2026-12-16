@@ -203,7 +203,21 @@ class ReleaseGates(unittest.TestCase):
                 release.publish()
             api.assert_not_called()
 
-    def test_upload_failure_keeps_release_draft(self):
+    def test_new_draft_visibility_timeout_is_bounded(self):
+        with patch.object(release, "find_release", return_value=None) as lookup, patch.object(release.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "not visible"):
+                release.wait_for_draft("fixture/repo", "v1")
+            self.assertEqual(lookup.call_count, 6)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4, 8, 16])
+
+    def test_new_draft_rejects_concurrent_publish_or_wrong_target(self):
+        for draft in ({"draft": False, "target_commitish": "abc"}, {"draft": True, "target_commitish": "other"}):
+            with patch.object(release, "find_release", return_value=draft) as lookup, patch.dict(release.os.environ, {"GITHUB_SHA": "abc"}):
+                with self.assertRaisesRegex(ValueError, "Unexpected release"):
+                    release.wait_for_draft("fixture/repo", "v1")
+                lookup.assert_called_once()
+
+    def test_delayed_draft_created_once_and_upload_failure_keeps_it_private(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             self.fixture(path)
@@ -217,11 +231,13 @@ class ReleaseGates(unittest.TestCase):
                     raise RuntimeError("simulated failed upload")
                 return ""
 
-            draft = {"id": 123, "draft": True}
-            with patch.object(release, "RELEASE", path), patch.object(release, "find_release", side_effect=[None, draft]), patch.object(release, "run", side_effect=run), patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
+            draft = {"id": 123, "draft": True, "target_commitish": "abc"}
+            with patch.object(release, "RELEASE", path), patch.object(release, "find_release", side_effect=[None, None, None, draft]), patch.object(release.time, "sleep") as sleep, patch.object(release, "run", side_effect=run), patch.dict(release.os.environ, {"GITHUB_REPOSITORY": "fixture/repo", "GITHUB_SHA": "abc"}):
                 with self.assertRaisesRegex(RuntimeError, "failed upload"):
                     release.publish()
-            self.assertTrue(any("--draft" in c for c in commands))
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+            self.assertEqual(sum("--draft" in c for c in commands), 1)
+            self.assertEqual(sum(c[:3] == ["gh", "release", "upload"] for c in commands), 1)
             self.assertFalse(any("--draft=false" in c for c in commands))
 
     def test_wrong_uploaded_digest_keeps_release_draft(self):

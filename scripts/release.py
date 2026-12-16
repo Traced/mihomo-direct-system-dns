@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -374,6 +375,20 @@ def assemble():
     write_checksums(RELEASE, metadata)
 
 
+def wait_for_draft(repo, version):
+    # A successful create can precede visibility in both GitHub read APIs.
+    # Retry only the reads, never create another draft or repeat an upload.
+    for delay in (0, 1, 2, 4, 8, 16):
+        if delay:
+            time.sleep(delay)
+        draft = find_release(repo, version)
+        if draft is not None:
+            if not draft["draft"] or draft["target_commitish"] != os.environ["GITHUB_SHA"]:
+                raise ValueError(f"Unexpected release state or target for {version}")
+            return draft
+    raise RuntimeError(f"Created {version} but its draft is still not visible after 31 seconds")
+
+
 def publish():
     metadata = validate_reports(RELEASE)
     version, repo = metadata["custom_version"], os.environ["GITHUB_REPOSITORY"]
@@ -393,11 +408,10 @@ def publish():
     if existing is None:
         run(["gh", "release", "create", version, "--repo", repo, "--draft", "--target",
              os.environ["GITHUB_SHA"], "--title", version, "--notes-file", str(RELEASE / "RELEASE-NOTES.md")])
+        draft = wait_for_draft(repo, version)
     else:
         run(["gh", "release", "edit", version, "--repo", repo, "--notes-file", str(RELEASE / "RELEASE-NOTES.md")])
-    draft = existing or find_release(repo, version)
-    if draft is None or not draft["draft"]:
-        raise ValueError("Expected an unpublished release draft")
+        draft = existing
     files.append(RELEASE / "SHA256SUMS")
     run(["gh", "release", "upload", version, "--repo", repo, "--clobber", *map(str, files)])
     uploaded = api(f"repos/{repo}/releases/{draft['id']}")
